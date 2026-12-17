@@ -49,6 +49,7 @@ import { sortPayments } from "./sort.js";
   var API_BASE = "/v1";
   var KEY_NAME = "stellargate.apiKey";
   var KEY_SAVED_AT = "stellargate.apiKeySavedAt";
+  var gatewayNetwork = "public";
 
   var t = window.I18N.t;
 
@@ -176,7 +177,7 @@ import { sortPayments } from "./sort.js";
 
   /** Stellar expert explorer URL for a transaction hash. @see format.js */
   function explorerTx(hash) {
-    return _explorerTx(hash);
+    return _explorerTx(hash, gatewayNetwork);
   }
 
   // ── Hash-state persistence (#696) ──────────────────────────────────────────
@@ -342,15 +343,15 @@ import { sortPayments } from "./sort.js";
   /** Reflect the current preferences into the settings dialog controls. */
   function syncPrefsUi() {
     var p = prefs.get();
-    var size = $("prefs-page-size");
+    var size = $("settings-page-size");
     if (size) size.value = String(p.pageSize);
     var auto = $("prefs-auto-refresh");
     if (auto) auto.checked = !!p.autoRefresh;
     var interval = $("settings-refresh-interval");
     if (interval) interval.value = String(p.refreshIntervalSec);
-    var theme = $("prefs-theme");
+    var theme = $("settings-theme");
     if (theme) theme.value = p.theme || "system";
-    var tz = $("prefs-timezone") || $("settings-timezone");
+    var tz = $("settings-timezone");
     if (tz) tz.value = p.timezone || "local";
     syncColumnMenuUi();
   }
@@ -358,9 +359,9 @@ import { sortPayments } from "./sort.js";
   /** Reflect column visibility into the column menu checkboxes. */
   function syncColumnMenuUi() {
     Array.prototype.forEach.call(
-      document.querySelectorAll("#columns-menu input[data-column]"),
+      document.querySelectorAll("#columns-menu input[data-column-toggle]"),
       function (box) {
-        var key = box.getAttribute("data-column");
+        var key = box.getAttribute("data-column-toggle");
         box.checked = isColumnVisible(key);
         box.disabled = ALWAYS_VISIBLE.indexOf(key) >= 0;
       }
@@ -397,7 +398,7 @@ import { sortPayments } from "./sort.js";
       var label = el("label", "columns-label");
       var box = document.createElement("input");
       box.type = "checkbox";
-      box.setAttribute("data-column", key);
+      box.setAttribute("data-column-toggle", key);
       box.checked = isColumnVisible(key);
       box.disabled = ALWAYS_VISIBLE.indexOf(key) >= 0;
       box.addEventListener("change", function () {
@@ -464,9 +465,6 @@ import { sortPayments } from "./sort.js";
     var settingsClose = $("settings-close");
     if (settingsClose) settingsClose.addEventListener("click", closeSettings);
 
-    var settingsDone = $("settings-done");
-    if (settingsDone) settingsDone.addEventListener("click", closeSettings);
-
     var settingsReset = $("settings-reset");
     if (settingsReset) settingsReset.addEventListener("click", resetPreferences);
 
@@ -484,7 +482,7 @@ import { sortPayments } from "./sort.js";
       });
     }
 
-    var size = $("prefs-page-size");
+    var size = $("settings-page-size");
     if (size) {
       size.addEventListener("change", function () {
         prefs.update({ pageSize: Number(size.value) || 25 });
@@ -510,14 +508,14 @@ import { sortPayments } from "./sort.js";
       });
     }
 
-    var theme = $("prefs-theme");
+    var theme = $("settings-theme");
     if (theme) {
       theme.addEventListener("change", function () {
         applyTheme(theme.value);
       });
     }
 
-    var tz = $("prefs-timezone") || $("settings-timezone");
+    var tz = $("settings-timezone");
     if (tz) {
       tz.addEventListener("change", function () {
         prefs.update({ timezone: tz.value });
@@ -787,11 +785,13 @@ import { sortPayments } from "./sort.js";
   var reloadPending = false;
   var autoRefreshTimer = null;
   var listAbort = null;
+  var backgroundRefresh = false;
 
   // ── Payment completion notifications (#814) ───────────────────────────────
 
   /** Pending payments the merchant opted in to watch, keyed by payment id. */
   var watchedPayments = {};
+  var watchTimers = {};
 
   /** The payment currently shown in the open detail drawer, if any. */
   var currentDetailPayment = null;
@@ -815,6 +815,19 @@ import { sortPayments } from "./sort.js";
     if (typeof Notification === "undefined") return;
     function startWatching() {
       watchedPayments[p.id] = { amount: p.amount, asset: p.asset };
+      if (watchTimers[p.id]) window.clearInterval(watchTimers[p.id]);
+      watchTimers[p.id] = window.setInterval(function () {
+        api("/payments/" + encodeURIComponent(p.id))
+          .then(function (latest) {
+            notifyWatchedPayments([latest]);
+            if (["completed", "underpaid", "expired"].indexOf(latest.status) >= 0) {
+              window.clearInterval(watchTimers[p.id]);
+              delete watchTimers[p.id];
+              if (currentDetailPayment && currentDetailPayment.id === p.id) syncNotifyButton(latest);
+            }
+          })
+          .catch(function () { /* the next tick retries */ });
+      }, 10000);
       syncNotifyButton(p);
     }
     if (Notification.permission === "granted") {
@@ -831,10 +844,14 @@ import { sortPayments } from "./sort.js";
     payments.forEach(function (p) {
       var watched = watchedPayments[p.id];
       if (!watched) return;
-      if (p.status !== "completed" && p.status !== "underpaid") return;
+      if (["completed", "underpaid", "expired"].indexOf(p.status) < 0) return;
       delete watchedPayments[p.id];
+      if (watchTimers[p.id]) {
+        window.clearInterval(watchTimers[p.id]);
+        delete watchTimers[p.id];
+      }
       if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
-      var title = p.status === "completed" ? "Payment completed" : "Payment underpaid";
+      var title = p.status === "completed" ? "Payment completed" : p.status === "expired" ? "Payment expired" : "Payment underpaid";
       new Notification(title, {
         body: formatAmount(watched.amount, watched.asset) + " · " + shortId(p.id),
       });
@@ -853,12 +870,17 @@ import { sortPayments } from "./sort.js";
         stateSnap.autoRefresh &&
         (!stateSnap.status || stateSnap.status === "pending")
       ) {
-        reload();
+        reload(true);
       }
     }, intervalMs);
   }
 
-  function reload() {
+  function reload(background) {
+    backgroundRefresh = !!background;
+    if (backgroundRefresh) {
+      loadPayments();
+      return;
+    }
     /* Everything shown (or seen) before this refresh is "old". */
     seenIds = Object.assign({}, seenIds || {}, seenAccum);
     store.resetPaging();
@@ -876,14 +898,15 @@ import { sortPayments } from "./sort.js";
     }
     store.update({ loading: true });
     setError($("list-error"), null);
-    announce("Loading payments");
+    if (!backgroundRefresh) announce("Loading payments");
 
-    var isFirstPage = !state.cursor;
+    var isFirstPage = !state.cursor || backgroundRefresh;
+    var requestState = backgroundRefresh ? Object.assign({}, state, { cursor: null }) : state;
     if (isFirstPage) showSkeletonRows(5);
 
     var controller = typeof AbortController === "function" ? new AbortController() : null;
     listAbort = controller;
-    api(buildListQuery(state), { signal: controller ? controller.signal : undefined })
+    api(buildListQuery(Object.assign({}, requestState, { timezone: activeZone() })), { signal: controller ? controller.signal : undefined })
       .then(function (body) {
         if (controller && controller.signal.aborted) return;
         clearSkeletonRows();
@@ -892,15 +915,23 @@ import { sortPayments } from "./sort.js";
         var payments = body.payments || [];
         notifyWatchedPayments(payments);
         markNewRows(payments, isFirstPage);
-        var rows = store.get().loadedPayments.concat(payments);
+        var rows;
+        if (backgroundRefresh) {
+          var updates = {};
+          payments.forEach(function (payment) { updates[payment.id] = payment; });
+          rows = payments.concat(store.get().loadedPayments.filter(function (old) { return !updates[old.id]; }))
+            .map(function (payment) { return updates[payment.id] || payment; });
+        } else {
+          rows = store.get().loadedPayments.concat(payments);
+        }
         store.update({ loadedPayments: rows });
         collectAssets(payments);
         renderRows();
         renderAssetTotals();
         renderVolumeChart(store.get().loadedPayments);
 
-        var more = payments.length === store.get().pageSize && !!body.next_cursor;
-        store.update({ cursor: more ? body.next_cursor : null });
+        var more = backgroundRefresh ? !!store.get().cursor : payments.length === store.get().pageSize && !!body.next_cursor;
+        if (!backgroundRefresh) store.update({ cursor: more ? body.next_cursor : null });
         show($("load-more"), more);
 
         var visible = store.visiblePayments();
@@ -944,6 +975,7 @@ import { sortPayments } from "./sort.js";
         if (controller && controller.signal.aborted) return;
         listAbort = null;
         store.update({ loading: false });
+        backgroundRefresh = false;
         if (reloadPending) {
           reloadPending = false;
           store.resetPaging();
@@ -1215,6 +1247,7 @@ import { sortPayments } from "./sort.js";
   function announceRow(visible, active) {
     var node = $("rows-status");
     if (!node) return;
+    if (backgroundRefresh) return;
     if (active < 0 || active >= visible.length) {
       node.textContent = visible.length
         ? visible.length + (visible.length === 1 ? " payment" : " payments")
@@ -1391,20 +1424,13 @@ import { sortPayments } from "./sort.js";
    * neutral bullet rather than guessing.
    */
   function statusGlyph(status) {
-    switch (status) {
-      case "pending":
-        return "\u25CF"; // ● filled circle
-      case "completed":
-        return "\u2714"; // ✔ check mark
-      case "underpaid":
-        return "\u25B2"; // ▲ up triangle
-      case "expired":
-        return "\u2716"; // ✖ ballot X
-      case "failed":
-        return "\u2716"; // ✖ ballot X
-      default:
-        return "\u25CB"; // ○ hollow circle
-    }
+    var svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.classList.add("status-glyph");
+    svg.setAttribute("aria-hidden", "true");
+    var use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    use.setAttribute("href", "#status-glyph-" + status);
+    svg.appendChild(use);
+    return svg;
   }
 
   /**
@@ -1413,9 +1439,7 @@ import { sortPayments } from "./sort.js";
    */
   function statusPill(status) {
     var pill = el("span", pillClass(status));
-    var glyph = el("span", "pill-glyph", statusGlyph(status));
-    glyph.setAttribute("aria-hidden", "true");
-    pill.appendChild(glyph);
+    pill.appendChild(statusGlyph(status));
     pill.appendChild(el("span", "pill-text", status));
     return pill;
   }
@@ -1729,7 +1753,7 @@ import { sortPayments } from "./sort.js";
       fields.appendChild(el("dt", null, pair[0]));
       fields.appendChild(el("dd", "mono", pair[1] == null ? "—" : pair[1]));
     });
-    var uri = buildSep7Uri(payment);
+    var uri = buildSep7Uri(payment, gatewayNetwork);
     $("invoice-uri").textContent = uri;
     clear($("invoice-qr"));
     if (typeof QRCode !== "undefined" && QRCode.toSvg) {
@@ -2126,7 +2150,7 @@ import { sortPayments } from "./sort.js";
     fillField("instr-id", payment.id);
 
     /* SEP-7 QR code (#763). */
-    var sep7Uri = buildSep7Uri(payment);
+    var sep7Uri = buildSep7Uri(payment, gatewayNetwork);
     var qrContainer = $("instr-qr");
     if (qrContainer) {
       if (typeof QRCode !== "undefined" && QRCode.toSvg) {
@@ -2161,6 +2185,7 @@ import { sortPayments } from "./sort.js";
       submitBtn.textContent = "Create payment";
     }
     setError($("create-payment-error"), null);
+    idempotencyKey = null;
     /* Focus the first field. */
     var amountInput = $("create-amount");
     if (amountInput) amountInput.focus();
@@ -2179,6 +2204,7 @@ import { sortPayments } from "./sort.js";
     if (openBtn) {
       openBtn.addEventListener("click", function () {
         resetCreateForm();
+        loadAcceptedAssets();
         openModal(dialog);
         var amountInput = $("create-amount");
         if (amountInput) amountInput.focus();
@@ -2258,7 +2284,7 @@ import { sortPayments } from "./sort.js";
       /* Generate a per-form idempotency key so a network retry doesn't create
          duplicates. A new key is minted each time the form is submitted fresh
          (but stays constant across retries of the same submission). (#760) */
-      var idempotencyKey = generateIdempotencyKey();
+      idempotencyKey = idempotencyKey || generateIdempotencyKey();
 
       api("/payments", {
         method: "POST",
@@ -2271,10 +2297,19 @@ import { sortPayments } from "./sort.js";
         .then(function (payment) {
           /* #761: show instructions panel with copy buttons and QR code. */
           showPaymentInstructions(payment);
-          /* Prepend the new payment to the loaded list. */
+          idempotencyKey = null;
+          /* Only add a new row when it matches the current view. */
           var payments = store.get().loadedPayments;
-          store.update({ loadedPayments: [payment].concat(payments) });
-          renderRows();
+          var visible = store.visiblePayments();
+          var matches = (!store.get().status || payment.status === store.get().status) &&
+            (!store.get().asset || (payment.asset || "XLM") === store.get().asset) &&
+            (!store.get().search || filterPaymentMatches(payment, store.get().search));
+          if (matches) {
+            store.update({ loadedPayments: [payment].concat(payments) });
+            renderRows();
+          } else {
+            announce("Payment created");
+          }
           loadSummary();
         })
         .catch(function (err) {
@@ -2288,6 +2323,35 @@ import { sortPayments } from "./sort.js";
           }
         });
     });
+  }
+
+  function loadAcceptedAssets() {
+    var select = $("create-asset");
+    if (!select) return;
+    fetch("/v1/assets", { headers: { Accept: "application/json" } })
+      .then(function (res) { if (!res.ok) throw new Error("asset list unavailable"); return res.json(); })
+      .then(function (assets) {
+        clear(select);
+        (assets || []).forEach(function (asset) {
+          var option = document.createElement("option");
+          option.value = asset.code;
+          option.textContent = asset.issuer ? asset.code + " (" + asset.issuer.slice(0, 6) + "…)" : asset.code + " (native)";
+          select.appendChild(option);
+        });
+        if (!select.options.length) select.appendChild(new Option("XLM (native)", "XLM"));
+      })
+      .catch(function () {
+        clear(select);
+        select.appendChild(new Option("XLM (native)", "XLM"));
+      });
+  }
+
+  var idempotencyKey = null;
+
+  function filterPaymentMatches(payment, query) {
+    var needle = String(query || "").toLowerCase();
+    return String(payment.id || "").toLowerCase().indexOf(needle) >= 0 ||
+      String(payment.memo || "").toLowerCase().indexOf(needle) >= 0;
   }
 
   /**
@@ -2354,6 +2418,7 @@ import { sortPayments } from "./sort.js";
         return res.json();
       })
       .then(function (body) {
+        gatewayNetwork = body.network || "public";
         var badge = $("network-badge");
         if (badge) badge.hidden = body.network === "public";
       })
@@ -2399,7 +2464,7 @@ import { sortPayments } from "./sort.js";
   }
 
   function pollHealth() {
-    fetch("/ready", { headers: { Accept: "application/json" } })
+    fetch("/v1/status", { headers: { Accept: "application/json" } })
       .then(function (res) {
         return res.json().then(function (body) {
           return { ok: res.ok, body: body };
@@ -2410,12 +2475,9 @@ import { sortPayments } from "./sort.js";
         if (!pill) return;
         pill.className = r.ok ? "pill pill-ok" : "pill pill-err";
         clear(pill);
-        var glyph = el("span", "pill-glyph", r.ok ? "\u2714" : "\u2716");
-        glyph.setAttribute("aria-hidden", "true");
+        var glyph = statusGlyph(r.ok ? "completed" : "failed");
         pill.appendChild(glyph);
-        pill.appendChild(
-          el("span", "pill-text", r.ok ? "healthy" : r.body.reason || "unavailable")
-        );
+        pill.appendChild(el("span", "pill-text", r.ok ? t("health.healthy") : r.body.reason || t("health.unavailable")));
         pill.title = JSON.stringify(r.body);
       })
       .catch(function () {
@@ -2423,10 +2485,9 @@ import { sortPayments } from "./sort.js";
         if (!pill) return;
         pill.className = "pill pill-err";
         clear(pill);
-        var glyph = el("span", "pill-glyph", "\u2716");
-        glyph.setAttribute("aria-hidden", "true");
+        var glyph = statusGlyph("failed");
         pill.appendChild(glyph);
-        pill.appendChild(el("span", "pill-text", "unreachable"));
+        pill.appendChild(el("span", "pill-text", t("health.unreachable")));
         pill.title = "Readiness request failed";
       });
   }
@@ -2637,14 +2698,16 @@ import { sortPayments } from "./sort.js";
 
   function openHelp() {
     store.update({ helpOpen: true });
-    show($("help"), true);
+    var help = $("help");
+    if (help && !help.open) help.showModal();
     var closeBtn = $("help-close");
     if (closeBtn) closeBtn.focus();
   }
 
   function closeHelp() {
     store.update({ helpOpen: false });
-    show($("help"), false);
+    var help = $("help");
+    if (help && help.open) help.close();
     var openBtn = $("help-open");
     if (openBtn) openBtn.focus();
   }
