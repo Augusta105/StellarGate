@@ -1218,7 +1218,7 @@ kbd {
   overflow-wrap: anywhere;
 }
 .fields .copy {
-  margin-left: 0.5rem;
+  margin-inline-start: 0.5rem;
   padding: 0.15rem 0.45rem;
   font-size: 0.75rem;
 }
@@ -1440,8 +1440,7 @@ kbd {
      menu is anchored to the viewport edge rather than the button, and the
      dialog already clamps to `calc(100vw - 2rem)` via the generic rule. */
   .column-menu {
-    left: 1rem;
-    right: 1rem;
+    inset-inline: 1rem;
     min-width: 0;
   }
 
