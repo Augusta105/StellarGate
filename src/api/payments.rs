@@ -658,50 +658,6 @@ fn parse_utc_timestamp(raw: &str) -> Result<String, ()> {
     Ok(truncated)
 }
 
-fn to_json(p: &db::Payment) -> Value {
-    // Canonicalize amount: parse to stroops and format back to canonical form.
-    // This ensures "10.00", "10.0", and "10" all serialize identically,
-    // eliminating spurious string-based comparisons across responses.
-    let canonical_amount = crate::money::parse_stroops(&p.amount)
-        .map(crate::money::stroops_to_string)
-        .unwrap_or_else(|| p.amount.clone());
-
-    // Canonicalize paid_amount the same way (defensive; it should already be
-    // canonical from horizon.rs, but this ensures consistency across all
-    // serialization paths).
-    let canonical_paid_amount = p
-        .paid_amount
-        .as_ref()
-        .and_then(|pa| crate::money::parse_stroops(pa).map(crate::money::stroops_to_string));
-
-    let payment_uri = build_sep7_uri(p, network);
-
-    json!({
-        "id": p.id,
-        "merchant_id": p.merchant_id,
-        "destination_address": p.destination_address,
-        "memo": p.memo,
-        "amount": canonical_amount,
-        "asset": p.asset,
-        // `null` for the native asset, which has no issuer.
-        "asset_issuer": p.asset_issuer,
-        "status": p.status,
-        "tx_hash": p.tx_hash,
-        "paid_amount": canonical_paid_amount,
-        "created_at": p.created_at,
-        "updated_at": p.updated_at,
-        "expires_at": p.expires_at,
-        // SEP-7 pay URI that encodes every field a wallet needs to prefill a
-        // payment: destination, amount (stroop-exact), asset, memo, and the
-        // network passphrase on non-public networks (issue #1012).
-        "payment_uri": payment_uri,
-        // `null` when the payment has no webhook configured; otherwise the
-        // status of its most recent delivery (`delivered` / `failed` /
-        // `pending`). Populated by the list handlers below.
-        "webhook_status": Value::Null,
-    })
-}
-
 /// Legacy alias kept so internal call sites that do not yet carry the network
 /// string still compile. New code should call [`to_json_with_network`].
 #[allow(dead_code)]
