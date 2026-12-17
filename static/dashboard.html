@@ -190,7 +190,7 @@
             <span>Status</span>
           </label>
           <label class="checkbox small">
-            <input type="checkbox" data-column-toggle="payment_id" checked disabled />
+            <input type="checkbox" data-column-toggle="id" checked disabled />
             <span>Payment ID</span>
           </label>
           <label class="checkbox small">
@@ -210,7 +210,7 @@
             <span>Webhook</span>
           </label>
           <label class="checkbox small">
-            <input type="checkbox" data-column-toggle="created_at" checked />
+            <input type="checkbox" data-column-toggle="created" checked />
             <span>Created</span>
           </label>
         </fieldset>
@@ -439,7 +439,7 @@
                 <span>Status</span>
               </label>
               <label class="checkbox small">
-                <input type="checkbox" data-column-toggle="payment_id" checked disabled />
+                <input type="checkbox" data-column-toggle="id" checked disabled />
                 <span>Payment ID</span>
               </label>
               <label class="checkbox small">
@@ -459,7 +459,7 @@
                 <span>Webhook</span>
               </label>
               <label class="checkbox small">
-                <input type="checkbox" data-column-toggle="created_at" checked />
+                <input type="checkbox" data-column-toggle="created" checked />
                 <span>Created</span>
               </label>
             </div>
@@ -497,7 +497,7 @@
              (id, prefix, created, revoked) and issue or revoke keys. Full key
              material is only ever shown once, in the reveal panel below, and
              is never placed in a URL, log line or console output. -->
-        <section id="admin-keys" class="card admin-keys" aria-labelledby="admin-keys-title">
+        <section id="admin-keys" class="card admin-keys" aria-labelledby="admin-keys-title" hidden>
           <h2 id="admin-keys-title">API keys</h2>
           <div class="toolbar admin-keys-toolbar">
             <label class="small" for="merchant-id">Merchant ID</label>
@@ -569,11 +569,13 @@
                       aria-label="Select all loaded payments"
                     />
                   </th>
-                  <th scope="col">Status</th>
-                  <th scope="col">Amount</th>
-                  <th scope="col">Memo</th>
-                  <th scope="col">Created</th>
-                  <th scope="col">Payment ID</th>
+                  <th scope="col" data-column="status">Status</th>
+                  <th scope="col" data-column="amount">Amount</th>
+                  <th scope="col" data-column="asset">Asset</th>
+                  <th scope="col" data-column="webhook">Webhook</th>
+                  <th scope="col" data-column="memo">Memo</th>
+                  <th scope="col" data-column="created">Created</th>
+                  <th scope="col" data-column="id">Payment ID</th>
                 </tr>
               </thead>
               <tbody id="rows"></tbody>
@@ -674,7 +676,7 @@
          cannot exist without appearing here and cannot be documented with the
          wrong key. Rendered as a dialog so it is announced as one, and kept out
          of #app so it is reachable from anywhere the app is. -->
-    <div id="help" class="help" role="dialog" aria-modal="true" aria-labelledby="help-title" hidden>
+    <dialog id="help" class="help" aria-modal="true" aria-labelledby="help-title">
       <div class="help-panel card">
         <div class="detail-head">
           <h2 id="help-title">Keyboard shortcuts</h2>
@@ -686,7 +688,7 @@
           <kbd>Esc</kbd> to close this panel.
         </p>
       </div>
-    </div>
+    </dialog>
 
     <!-- Create payment dialog (#758 / #760 / #761 / #763).
          A real <dialog> so it gets top-layer behaviour, ::backdrop, Escape and

@@ -165,7 +165,8 @@
     root.dir = RTL.indexOf(locale) >= 0 ? "rtl" : "ltr";
     document.title = t("app.title");
     Array.prototype.forEach.call(document.querySelectorAll("[data-i18n]"), function (node) {
-      node.textContent = t(node.getAttribute("data-i18n"));
+      var textNode = node.querySelector(".pill-text");
+      (textNode || node).textContent = t(node.getAttribute("data-i18n"));
     });
     setAttr("placeholder", "placeholder");
     setAttr("title", "title");
