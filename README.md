@@ -1517,6 +1517,23 @@ def verify(raw_body: bytes, headers, secret: str, tolerance: int = 300) -> bool:
     return hmac.compare_digest(expected, headers.get("X-StellarGate-Signature", ""))
 ```
 
+### Runnable receiver examples
+
+The examples use only each language's standard library, listen on
+`127.0.0.1:8080`, verify the exact raw request body before parsing JSON, and
+read the signing key from `WEBHOOK_SECRET`. Run one from the repository root:
+
+```sh
+WEBHOOK_SECRET='your-webhook-secret' node examples/webhook-receivers/node.mjs
+WEBHOOK_SECRET='your-webhook-secret' python3 examples/webhook-receivers/python.py
+WEBHOOK_SECRET='your-webhook-secret' go run examples/webhook-receivers/go.go
+```
+
+Configure the payment's webhook URL to a publicly reachable HTTPS endpoint
+that forwards to the receiver. Each sample logs the authenticated event and
+payment ID; replace that handler with idempotent application logic before
+using it to fulfill orders.
+
 ### Delivery Guarantees
 
 Delivery is **at-least-once**. A receiver may see the same event more than once — after an inline retry, a redrive, or a manual redelivery — so handlers must be idempotent. Key on `payment_id` plus `event`.
