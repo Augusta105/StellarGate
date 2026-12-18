@@ -176,13 +176,8 @@ where
 #[derive(Deserialize)]
 pub struct CreatePaymentRequest {
     pub amount: String,
-    #[serde(default = "default_asset")]
-    pub asset: String,
+    pub asset: Option<String>,
     pub webhook_url: Option<String>,
-}
-
-fn default_asset() -> String {
-    "XLM".into()
 }
 
 pub async fn create(
@@ -192,8 +187,16 @@ pub async fn create(
     headers: HeaderMap,
     JsonBody(body): JsonBody<CreatePaymentRequest>,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
-    let asset = body.asset.to_uppercase();
     let accepted = &state.config.accepted_assets;
+    /* When the client omits `asset`, default to the first configured accepted
+    asset rather than a hard-coded XLM: a USDC-only gateway must not reject a
+    request the client never made in XLM (issue #1186). */
+    let requested = body
+        .asset
+        .clone()
+        .or_else(|| accepted.first().map(|a| a.code.clone()))
+        .unwrap_or_default();
+    let asset = requested.to_uppercase();
     /* Resolve the *whole* asset identity, not just the code: the issuer is
     persisted with the intent so the pair can be audited, reported to the
     merchant, and reconciled against an external ledger later (issue #223).
@@ -207,7 +210,7 @@ pub async fn create(
             .join(", ");
         return Err(AppError::bad_request(
             "unsupported_asset",
-            format!("unsupported asset '{}'; supported: {}", body.asset, codes),
+            format!("unsupported asset '{}'; supported: {}", requested, codes),
         ));
     };
     if !money::is_valid_amount(&body.amount) {
