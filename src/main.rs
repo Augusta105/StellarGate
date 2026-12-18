@@ -178,9 +178,13 @@ async fn main() -> Result<()> {
 
     // Signal the workers at the same time as the HTTP graceful shutdown starts
     // so both drain in parallel rather than sequentially.
+    let (deadline_tx, mut deadline_rx) = tokio::sync::watch::channel(None);
     let shutdown_tx_signal = shutdown_tx.clone();
+    let deadline_tx_signal = deadline_tx.clone();
     let http_shutdown = async move {
         shutdown_signal().await;
+        let deadline = tokio::time::Instant::now() + shutdown_grace;
+        let _ = deadline_tx_signal.send(Some(deadline));
         let _ = shutdown_tx_signal.send(true);
     };
 
@@ -201,28 +205,34 @@ async fn main() -> Result<()> {
         }
     };
 
-    let shutdown = async {
+    let mut shutdown = Box::pin(async {
         if let Err(e) = serve.await {
             warn!(error = %e, "HTTP server error during shutdown");
         }
-        // Start the worker deadline when shutdown begins, after the server has
-        // finished draining requests; startup uptime must not consume it.
-        let deadline = tokio::time::Instant::now() + shutdown_grace;
-        tokio::time::timeout_at(deadline, drain).await.is_ok()
-    };
+        drain.await;
+    });
 
-    if !shutdown.await {
-        let running: Vec<String> = health
-            .snapshots()
-            .into_iter()
-            .filter(|task| task.running)
-            .map(|task| task.name)
-            .collect();
-        warn!(
-            timeout_secs = shutdown_grace.as_secs(),
-            ?running,
-            "shutdown deadline reached; forcing exit with tasks still running"
-        );
+    tokio::select! {
+        _ = &mut shutdown => {}
+        changed = deadline_rx.changed() => {
+            if changed.is_ok() {
+                if let Some(deadline) = *deadline_rx.borrow() {
+                    if tokio::time::timeout_at(deadline, &mut shutdown).await.is_err() {
+                        let running: Vec<String> = health
+                            .snapshots()
+                            .into_iter()
+                            .filter(|task| task.running)
+                            .map(|task| task.name)
+                            .collect();
+                        warn!(
+                            timeout_secs = shutdown_grace.as_secs(),
+                            ?running,
+                            "shutdown deadline reached; forcing exit with tasks still running"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     info!("shutdown complete");
