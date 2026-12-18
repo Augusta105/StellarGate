@@ -301,6 +301,8 @@ fn dashboard_routes() -> axum::Router<Arc<AppState>> {
         .route("/dashboard/admin", get(dashboard_admin_html))
         .route("/dashboard/admin.js", get(dashboard_admin_js))
         .route("/dashboard", get(dashboard_html))
+        .route("/manifest.webmanifest", get(dashboard_manifest))
+        .route("/icon.svg", get(dashboard_icon_svg))
         .route("/dashboard/app.css", get(dashboard_css))
         .route("/dashboard/app.js", get(dashboard_js))
         .route("/dashboard/favicon.svg", get(dashboard_favicon))
@@ -439,6 +441,7 @@ fn api_v1(
                   own payment has no API key. See `payments::get_by_id`. */
                 .route("/{id}", get(payments::get_by_id)),
         )
+        .merge(webhooks)
 }
 /// Tag a response served from an unversioned path as deprecated.
 ///
