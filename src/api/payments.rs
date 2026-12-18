@@ -777,6 +777,7 @@ pub async fn list_webhooks(
 
     Ok(Json(json!({
         "payment_id": payment.id,
+        "paymentId": payment.id,
         "deliveries": deliveries.iter().map(delivery_to_json).collect::<Vec<_>>(),
     })))
 }
@@ -801,14 +802,19 @@ fn delivery_to_json(d: &db::WebhookDelivery) -> Value {
     json!({
         "id": d.id,
         "payment_id": d.payment_id,
+        "paymentId": d.payment_id,
         "url": d.url,
         "event": d.event(),
         "status": d.status,
         "attempts": d.attempts,
         "manual_attempts": d.manual_attempts,
+        "manualAttempts": d.manual_attempts,
         "last_attempt": d.last_attempt,
+        "lastAttempt": d.last_attempt,
         "acknowledged_at": d.acknowledged_at,
+        "acknowledgedAt": d.acknowledged_at,
         "created_at": d.created_at,
+        "createdAt": d.created_at,
     })
 }
 
