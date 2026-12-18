@@ -1373,6 +1373,7 @@ const DASHBOARD_CSP: &str = "default-src 'none'; \
      script-src 'self'; \
      style-src 'self'; \
      img-src 'self'; \
+     manifest-src 'self'; \
      connect-src 'self'; \
      form-action 'none'; \
      frame-ancestors 'none'; \
