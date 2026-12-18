@@ -870,6 +870,12 @@ pub async fn redeliver_webhook(
         ));
     }
 
+    // Validate the target before claiming the row; a rejected SSRF target must
+    // not leave the delivery permanently stuck in `sending`.
+    let client = crate::webhook::safe_client(&state, &delivery.url)
+        .await
+        .map_err(|_| AppError::new(StatusCode::BAD_REQUEST, "webhook_target_blocked", "webhook target is not allowed"))?;
+
     /* Claim the row atomically before sending (issue #993). This prevents a
     concurrent redrive worker tick from sending the same delivery simultaneously.
     For already-delivered rows re-sent with force=true the row status is
@@ -885,18 +891,6 @@ pub async fn redeliver_webhook(
             ));
         }
     }
-
-    // Re-validate the target on every redelivery — the delivery row may be old,
-    // so a stale-but-once-valid URL must not become a standing SSRF pivot.
-    let client = crate::webhook::safe_client(&state, &delivery.url)
-        .await
-        .map_err(|_| {
-            AppError::new(
-                StatusCode::BAD_REQUEST,
-                "webhook_target_blocked",
-                "webhook target is not allowed",
-            )
-        })?;
 
     /* Re-send the original payload, re-signed with a fresh timestamp so the
     receiver's replay-tolerance window is measured from this redelivery. The
