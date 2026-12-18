@@ -1,6 +1,7 @@
 use crate::api::payments::{AppError, JsonBody};
 use crate::{AppState, db};
 use axum::{
+    body::to_bytes,
     Json,
     extract::{ConnectInfo, Extension, Path, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
@@ -300,7 +301,13 @@ fn dashboard_routes() -> axum::Router<Arc<AppState>> {
     axum::Router::new()
         .route("/dashboard/admin", get(dashboard_admin_html))
         .route("/dashboard/admin.js", get(dashboard_admin_js))
+        .route("/dashboard/manifest.webmanifest", get(dashboard_manifest))
+        .route("/dashboard/icon.svg", get(dashboard_icon_svg))
+        .route("/dashboard/icon-192.png", get(dashboard_icon_192))
+        .route("/dashboard/icon-512.png", get(dashboard_icon_512))
         .route("/dashboard", get(dashboard_html))
+        .route("/manifest.webmanifest", get(dashboard_manifest))
+        .route("/icon.svg", get(dashboard_icon_svg))
         .route("/dashboard/app.css", get(dashboard_css))
         .route("/dashboard/app.js", get(dashboard_js))
         .route("/dashboard/favicon.svg", get(dashboard_favicon))
@@ -316,6 +323,8 @@ fn dashboard_routes() -> axum::Router<Arc<AppState>> {
         .route("/dashboard/keys.js", get(dashboard_keys_js))
         .route("/dashboard/vendor/qrcode.js", get(dashboard_qrcode_js))
         .route("/dashboard/theme.js", get(dashboard_theme_js))
+        .route("/dashboard/prefs.js", get(dashboard_prefs_js))
+        .route("/dashboard/sort.js", get(dashboard_sort_js))
         .layer(tower_http::compression::CompressionLayer::new())
 }
 
@@ -429,6 +438,7 @@ fn api_v1(
     axum::Router::new()
         .nest("/merchants", merchants)
         .route("/assets", get(list_assets))
+        .route("/status", get(status_info))
         .nest(
             "/payments",
             axum::Router::new()
@@ -440,6 +450,12 @@ fn api_v1(
                   own payment has no API key. See `payments::get_by_id`. */
                 .route("/{id}", get(payments::get_by_id)),
         )
+        // The test-delivery router lives at `/v1/webhooks/test` (issue #1144).
+        .merge(webhooks)
+}
+
+async fn status_info() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
 }
 /// Tag a response served from an unversioned path as deprecated.
 ///
@@ -550,8 +566,8 @@ async fn require_admin_secret(
     // immediately without touching any caller-supplied value (issue #244).
     if configured.is_empty() {
         return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "missing or invalid admin secret", "code": "unauthorized" })),
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "merchant provisioning is disabled", "code": "provisioning_disabled" })),
         )
             .into_response();
     }
@@ -702,7 +718,7 @@ async fn provision_merchant(
 async fn issue_api_key(
     State(state): State<Arc<AppState>>,
     Path(merchant_id): Path<String>,
-    body: Option<JsonBody<IssueKeyRequest>>,
+    req: Request,
 ) -> Result<impl IntoResponse, AppError> {
     if !db::merchant_exists(&state.pool, &merchant_id).await? {
         return Err(AppError::not_found(
@@ -711,7 +727,24 @@ async fn issue_api_key(
         ));
     }
 
-    let label = body.and_then(|JsonBody(b)| b.label);
+    let content_type = req.headers().get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok()).unwrap_or("");
+    let bytes = to_bytes(req.into_body(), MAX_BODY_BYTES)
+        .await
+        .map_err(|_| AppError::bad_request("invalid_request", "invalid request body"))?;
+    let label = if bytes.is_empty() {
+        None
+    } else {
+        if !content_type.starts_with("application/json") {
+            return Err(AppError::unsupported_media_type(
+                "unsupported_media_type",
+                "Content-Type must be application/json",
+            ));
+        }
+        serde_json::from_slice::<IssueKeyRequest>(&bytes)
+            .map_err(|_| AppError::bad_request("invalid_request", "invalid request body"))?
+            .label
+    };
     if let Some(l) = &label
         && l.len() > 100
     {
@@ -850,25 +883,26 @@ struct IssueKeyRequest {
     label: Option<String>,
 }
 
-async fn dashboard_manifest() -> impl IntoResponse {
+async fn dashboard_manifest(headers: HeaderMap) -> impl IntoResponse {
     dashboard_asset(
         include_str!("../../static/manifest.webmanifest"),
         "application/manifest+json",
+        &headers,
     )
 }
 
-async fn dashboard_icon_svg() -> impl IntoResponse {
-    dashboard_asset(include_str!("../../static/icon.svg"), "image/svg+xml")
+async fn dashboard_icon_svg(headers: HeaderMap) -> impl IntoResponse {
+    dashboard_asset(include_str!("../../static/icon.svg"), "image/svg+xml", &headers)
 }
 
-async fn dashboard_icon_192() -> impl IntoResponse {
+async fn dashboard_icon_192(_headers: HeaderMap) -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))],
         include_bytes!("../../static/icon-192.png").as_slice(),
     )
 }
 
-async fn dashboard_icon_512() -> impl IntoResponse {
+async fn dashboard_icon_512(_headers: HeaderMap) -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))],
         include_bytes!("../../static/icon-512.png").as_slice(),
@@ -1366,6 +1400,8 @@ const DASHBOARD_QRCODE_JS: &str = include_str!("../../static/vendor/qrcode.js");
 const DASHBOARD_FAVICON: &str = include_str!("../../static/favicon.svg");
 const DASHBOARD_I18N_JS: &str = include_str!("../../static/i18n.js");
 const DASHBOARD_THEME_JS: &str = include_str!("../../static/dashboard-theme.js");
+const DASHBOARD_PREFS_JS: &str = include_str!("../../static/prefs.js");
+const DASHBOARD_SORT_JS: &str = include_str!("../../static/sort.js");
 
 /// Locks the dashboard to its own origin: no third-party script, style, frame
 /// or connection. The page ships no inline script or style, so this needs no
@@ -1409,7 +1445,12 @@ fn dashboard_asset(body: &'static str, content_type: &'static str, req: &HeaderM
 }
 
 async fn network_info(State(state): State<Arc<AppState>>) -> Json<Value> {
-    Json(json!({ "network": state.config.network }))
+    let passphrase = if state.config.network == "public" {
+        "Public Global Stellar Network ; September 2015"
+    } else {
+        "Test SDF Network ; September 2015"
+    };
+    Json(json!({ "network": state.config.network, "network_passphrase": passphrase }))
 }
 
 /// `GET /v1/assets` — list the asset codes and issuers this gateway accepts.
@@ -1470,6 +1511,14 @@ async fn dashboard_qrcode_js(headers: HeaderMap) -> Response {
 
 async fn dashboard_theme_js(headers: HeaderMap) -> Response {
     dashboard_asset(DASHBOARD_THEME_JS, "text/javascript; charset=utf-8", &headers)
+}
+
+async fn dashboard_prefs_js(headers: HeaderMap) -> Response {
+    dashboard_asset(DASHBOARD_PREFS_JS, "text/javascript; charset=utf-8", &headers)
+}
+
+async fn dashboard_sort_js(headers: HeaderMap) -> Response {
+    dashboard_asset(DASHBOARD_SORT_JS, "text/javascript; charset=utf-8", &headers)
 }
 
 async fn dashboard_favicon(headers: HeaderMap) -> Response {

@@ -1,6 +1,6 @@
 use anyhow::Result;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{Pool, Row, Sqlite};
+use sqlx::{Acquire, Pool, Row, Sqlite};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -713,12 +713,12 @@ async fn rebuild_on(
 ) -> Result<()> {
     let mut tx = conn.begin().await?;
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE TEMP TABLE {table}_rebuild_src AS SELECT * FROM {table}"
-    ))
+    )))
     .execute(&mut *tx)
     .await?;
-    sqlx::query(&format!("DROP TABLE {table}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {table}")))
         .execute(&mut *tx)
         .await?;
     sqlx::query(create).execute(&mut *tx).await?;
@@ -728,12 +728,12 @@ async fn rebuild_on(
             .fetch_all(&mut *tx)
             .await?;
     let column_list = columns.join(", ");
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {table} ({column_list}) SELECT {column_list} FROM temp.{table}_rebuild_src"
-    ))
+    )))
     .execute(&mut *tx)
     .await?;
-    sqlx::query(&format!("DROP TABLE temp.{table}_rebuild_src"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE temp.{table}_rebuild_src")))
         .execute(&mut *tx)
         .await?;
 
@@ -741,7 +741,7 @@ async fn rebuild_on(
         sqlx::query(index).execute(&mut *tx).await?;
     }
 
-    if !sqlx::query("PRAGMA foreign_key_check")
+    if !sqlx::query::<sqlx::Sqlite>("PRAGMA foreign_key_check")
         .fetch_all(&mut *tx)
         .await?
         .is_empty()
@@ -1022,6 +1022,18 @@ pub async fn list_pending(pool: &Db) -> Result<Vec<Payment>> {
     .await?;
 
     Ok(rows.iter().map(row_to_payment).collect())
+}
+
+/// Return the oldest non-expired open intent without loading full payment rows.
+pub async fn earliest_open_created_at(pool: &Db) -> Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT MIN(created_at) FROM payments
+         WHERE status IN ('pending', 'underpaid')
+           AND expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now')",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(Into::into)
 }
 
 /// Transition up to `batch_size` watchable payments whose TTL has elapsed to

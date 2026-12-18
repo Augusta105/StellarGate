@@ -44,6 +44,8 @@ RUN useradd -r -u 1001 -U stellargate \
     && mkdir /data \
     && chown stellargate:stellargate /data
 
+VOLUME ["/data"]
+
 COPY --from=builder /app/target/release/stellargate /usr/local/bin/stellargate
 
 USER stellargate

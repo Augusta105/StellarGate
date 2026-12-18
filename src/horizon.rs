@@ -748,11 +748,14 @@ pub fn headroom_below_warn_threshold(stroops: i64) -> bool {
 /// this mirrors the plain string-formatting the old inline `check_trustlines`
 /// body used.
 fn horizon_account_url(horizon_url: &str, account: &str) -> anyhow::Result<String> {
-    Ok(format!(
-        "{}/accounts/{}",
-        horizon_url.trim_end_matches('/'),
-        account,
-    ))
+    let mut url = reqwest::Url::parse(horizon_url)
+        .map_err(|e| anyhow::anyhow!("invalid Horizon URL {horizon_url:?}: {e}"))?;
+    let mut segments = url
+        .path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("Horizon URL cannot be used as a path base"))?;
+    segments.pop_if_empty();
+    segments.extend(["accounts", account]);
+    Ok(url.to_string())
 }
 
 /// Fetch the gateway account (balances/trustlines) from Horizon at `url`.
@@ -995,11 +998,7 @@ async fn starting_cursor(state: &Arc<AppState>) -> anyhow::Result<String> {
     /* `list_pending` returns oldest-first, so the first row (if any) is the
     earliest `created_at` we must not scan past. A payment settling this
     intent cannot have landed before the intent existed. */
-    let earliest_open = db::list_pending(&state.pool)
-        .await?
-        .into_iter()
-        .next()
-        .map(|p| p.created_at);
+    let earliest_open = db::earliest_open_created_at(&state.pool).await?;
 
     let mut next_cursor: Option<String> = None;
     let mut skipped = 0usize;

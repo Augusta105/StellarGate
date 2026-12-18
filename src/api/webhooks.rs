@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::{Json, extract::State};
+use axum::{Json, extract::State, extract::rejection::JsonRejection};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -28,8 +28,9 @@ pub struct TestWebhookRequest {
 /// code, so the response does not reveal internal addresses.
 pub async fn send_test(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<TestWebhookRequest>,
+    req: Result<Json<TestWebhookRequest>, JsonRejection>,
 ) -> Result<Json<Value>, AppError> {
+    let Json(req) = req.map_err(|_| AppError::bad_request("invalid_json", "request body must be valid JSON"))?;
     let client = webhook::safe_client(&state, &req.url)
         .await
         .map_err(|_| AppError::bad_request("invalid_webhook_url", "webhook URL is not allowed"))?;

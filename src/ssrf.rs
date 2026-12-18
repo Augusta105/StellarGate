@@ -22,6 +22,7 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 pub struct SafeTarget {
     host: String,
     addr: SocketAddr,
+    addrs: Vec<SocketAddr>,
 }
 
 impl SafeTarget {
@@ -60,24 +61,25 @@ pub async fn validate(url: &str, allow_private: bool) -> Result<SafeTarget> {
         .port_or_known_default()
         .ok_or_else(|| anyhow!("webhook_url has no resolvable port"))?;
 
-    let addr = tokio::time::timeout(
+    let lookup = tokio::time::timeout(
         RESOLVE_TIMEOUT,
         tokio::net::lookup_host((host.as_str(), port)),
     )
     .await
     .map_err(|_| anyhow!("timed out resolving webhook host {host:?}"))?
-    .map_err(|e| anyhow!("failed to resolve webhook host {host:?}: {e}"))?
-    .next()
-    .ok_or_else(|| anyhow!("webhook host {host:?} did not resolve to any address"))?;
+    .map_err(|e| anyhow!("failed to resolve webhook host {host:?}: {e}"))?;
+    let addrs: Vec<SocketAddr> = lookup.collect();
 
-    if !allow_private && is_blocked_ip(addr.ip()) {
+    if addrs.is_empty() {
+        return Err(anyhow!("webhook host {host:?} did not resolve to any address"));
+    }
+    if !allow_private && addrs.iter().any(|addr| is_blocked_ip(addr.ip())) {
         return Err(anyhow!(
-            "webhook_url host {host:?} resolves to a disallowed address ({})",
-            addr.ip()
+            "webhook_url host {host:?} resolves to a disallowed address"
         ));
     }
 
-    Ok(SafeTarget { host, addr })
+    Ok(SafeTarget { host, addr: addrs[0], addrs })
 }
 
 /// Build a client that connects to `target.addr` for `target.host` regardless
@@ -94,7 +96,7 @@ pub fn pinned_client(target: &SafeTarget, timeout: Duration) -> reqwest::Result<
         // of a redirect has not passed the SSRF validation and pinning above.
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("StellarGate/", env!("CARGO_PKG_VERSION")))
-        .resolve(&target.host, target.addr)
+        .resolve_to_addrs(&target.host, &target.addrs)
         .build()
 }
 
