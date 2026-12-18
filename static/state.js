@@ -20,7 +20,7 @@
  * `node --test`, which is what makes these modules unit-testable (issue #723).
  * The file names match the routes they are served on, so `./format.js` is
  * `/dashboard/format.js` once the page loads. */
-import { filterByAmount, filterPayments } from "./format.js";
+import { compareDecimal, filterByAmount, filterPayments } from "./format.js";
 
 /**
  * A payment as returned by `GET /payments` (see `openapi.yaml`).
@@ -273,10 +273,8 @@ export function createStore(seed) {
     if (av === undefined || av === null) return 0;
     if (bv === undefined || bv === null) return 0;
     if (key === "amount") {
-      var an = Number(av);
-      var bn = Number(bv);
-      if (isNaN(an) || isNaN(bn)) return 0;
-      return an === bn ? 0 : an < bn ? -1 : 1;
+      var decimal = compareDecimal(av, bv);
+      return isNaN(decimal) ? 0 : decimal;
     }
     // created_at is an ISO-8601 string, so lexical order is chronological.
     var as = String(av);
@@ -492,13 +490,13 @@ export const REFRESH_INTERVALS = [10, 30, 60, 300];
 
 /** Every table column, in display order. The single source of truth. */
 export const COLUMNS = [
-  { id: "id", label: "Payment ID", alwaysVisible: true },
-  { id: "created_at", label: "Created", alwaysVisible: false },
-  { id: "amount", label: "Amount", alwaysVisible: false },
-  { id: "currency", label: "Currency", alwaysVisible: false },
   { id: "status", label: "Status", alwaysVisible: true },
-  { id: "description", label: "Memo", alwaysVisible: false },
-  { id: "customer_email", label: "Customer", alwaysVisible: false },
+  { id: "amount", label: "Amount", alwaysVisible: false },
+  { id: "asset", label: "Asset", alwaysVisible: false },
+  { id: "webhook", label: "Webhook", alwaysVisible: false },
+  { id: "memo", label: "Memo", alwaysVisible: false },
+  { id: "created", label: "Created", alwaysVisible: false },
+  { id: "id", label: "Payment ID", alwaysVisible: true },
 ];
 
 /** The columns that can be toggled in the column menu. */
