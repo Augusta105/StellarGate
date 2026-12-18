@@ -162,6 +162,23 @@ async fn dispatch_delivers_successfully_with_valid_signature() {
 }
 
 #[tokio::test]
+async fn dispatch_rejects_disallowed_webhook_url_scheme() {
+    let mut cfg = make_config("test-secret", 1);
+    cfg.webhook_allow_private_targets = false;
+    let state = setup_state(cfg).await;
+    let payment = create_test_payment(&state, "file:///tmp/should-not-send").await;
+
+    webhook::dispatch(&state, &payment, "payment.completed", None).await;
+
+    let deliveries = db::list_webhook_deliveries(&state.pool, &payment.id)
+        .await
+        .expect("delivery row should be persisted");
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].status, "failed");
+    assert_eq!(deliveries[0].attempts, 0);
+}
+
+#[tokio::test]
 async fn dispatch_retries_on_5xx_then_succeeds() {
     let server = MockServer::start().await;
     let calls = Arc::new(AtomicUsize::new(0));
