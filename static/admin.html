@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>StellarGate Admin</title>
     <link rel="stylesheet" href="/dashboard/app.css" />
+    <script src="/dashboard/theme.js"></script>
   </head>
   <body>
     <section id="admin-gate" class="gate">
@@ -40,6 +41,7 @@
       <main>
         <section class="card">
           <h2>Merchant API keys</h2>
+          <button id="new-merchant" type="button" class="primary">New merchant</button>
           <form id="merchant-form" autocomplete="off">
             <label for="merchant-id">Merchant ID</label>
             <input id="merchant-id" name="merchant-id" placeholder="merchant ID" required />
@@ -51,7 +53,11 @@
             <input id="key-label" maxlength="100" />
             <button type="submit" class="primary">Issue key</button>
           </form>
-          <p id="new-key" class="mono" hidden></p>
+          <p id="new-key" hidden>
+            <span>Save this key now; it is shown once:</span>
+            <code id="new-key-value" class="mono"></code>
+            <button id="copy-key" type="button">Copy</button>
+          </p>
           <button id="hide-key" type="button" hidden>Hide issued key</button>
           <ul id="admin-output" class="deliveries" aria-live="polite"></ul>
         </section>

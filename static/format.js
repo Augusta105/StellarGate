@@ -17,8 +17,8 @@
 export const EMPTY = "—";
 
 /** Public explorer used for the transaction link in the detail panel. */
-export const EXPLORER_TX_BASE =
-  "https://stellar.expert/explorer/public/tx/";
+export const EXPLORER_TX_BASE = "https://stellar.expert/explorer/public/tx/";
+export const EXPLORER_TESTNET_TX_BASE = "https://stellar.expert/explorer/testnet/tx/";
 
 /**
  * Localised timestamp for an ISO-8601 instant.
@@ -155,12 +155,12 @@ export function shortId(id) {
  * that reads as a real value to whoever is reconciling it against the chain.
  */
 export function formatAmount(amount, asset) {
-  var n = Number(amount);
-  if (!isFinite(n)) return String(amount) + " " + asset;
-  return trimZeros(n.toFixed(7)) + " " + asset;
+  var value = String(amount === undefined || amount === null ? "" : amount).trim();
+  if (!/^\d+(\.\d+)?$/.test(value)) return value + " " + asset;
+  return trimZeros(value) + " " + asset;
 }
 
-/** Strip trailing zeros (and a bare trailing decimal point) from a fixed-7 string. */
+/** Strip trailing zeros (and a bare trailing decimal point) from a decimal string. */
 function trimZeros(fixed) {
   return fixed.replace(/\.?0+$/, "");
 }
@@ -232,8 +232,9 @@ export function pillClass(status) {
 }
 
 /** Explorer deep link for a transaction hash. The hash is encoded, never trusted. */
-export function explorerTx(txHash) {
-  return EXPLORER_TX_BASE + encodeURIComponent(String(txHash));
+export function explorerTx(txHash, network) {
+  var base = network && network !== "public" ? EXPLORER_TESTNET_TX_BASE : EXPLORER_TX_BASE;
+  return base + encodeURIComponent(String(txHash));
 }
 
 /** Column order of the CSV export (issue #706). */
@@ -299,17 +300,24 @@ export function buildListQuery(filters) {
   if (f.status) parts.push("status=" + encodeURIComponent(f.status));
   if (f.asset) parts.push("asset=" + encodeURIComponent(f.asset));
   if (f.createdAfter) {
+    var after = f.timezone === "utc" ? new Date(f.createdAfter + "T00:00:00Z") : localDate(f.createdAfter, false);
     parts.push(
-      "created_after=" + encodeURIComponent(f.createdAfter + "T00:00:00Z")
+      "created_after=" + encodeURIComponent(after.toISOString())
     );
   }
   if (f.createdBefore) {
+    var before = f.timezone === "utc" ? new Date(f.createdBefore + "T23:59:59.999Z") : localDate(f.createdBefore, true);
     parts.push(
-      "created_before=" + encodeURIComponent(f.createdBefore + "T23:59:59Z")
+      "created_before=" + encodeURIComponent(before.toISOString())
     );
   }
   if (f.cursor) parts.push("cursor=" + encodeURIComponent(f.cursor));
   return "/payments?" + parts.join("&");
+}
+
+function localDate(value, endOfDay) {
+  var parts = String(value).split("-").map(Number);
+  return new Date(parts[0], parts[1] - 1, parts[2], endOfDay ? 23 : 0, endOfDay ? 59 : 0, endOfDay ? 59 : 0, endOfDay ? 999 : 0);
 }
 
 /**
@@ -327,20 +335,14 @@ export function buildListQuery(filters) {
  * @param {object} payment  A payment record from the API.
  * @returns {string}        The full web+stellar:pay URI.
  */
-export function buildSep7Uri(payment) {
+export function buildSep7Uri(payment, network) {
   var p = payment || {};
   var params = [];
   if (p.destination_address) {
     params.push("destination=" + encodeURIComponent(p.destination_address));
   }
   if (p.amount) {
-    // Strip trailing zeros the same way formatAmount does, so "10.0000000"
-    // becomes "10" in the URI — wallets display this value to the user.
-    var n = Number(p.amount);
-    var amtStr = isFinite(n)
-      ? n.toFixed(7).replace(/\.?0+$/, "")
-      : String(p.amount);
-    params.push("amount=" + encodeURIComponent(amtStr));
+    params.push("amount=" + encodeURIComponent(trimZeros(String(p.amount))));
   }
   var asset = String(p.asset || "XLM").toUpperCase();
   if (asset !== "XLM") {
@@ -353,6 +355,9 @@ export function buildSep7Uri(payment) {
   if (p.memo) {
     params.push("memo=" + encodeURIComponent(p.memo));
     params.push("memo_type=MEMO_TEXT");
+  }
+  if (network && network !== "public") {
+    params.push("network_passphrase=" + encodeURIComponent("Test SDF Network ; September 2015"));
   }
   return "web+stellar:pay?" + params.join("&");
 }
