@@ -100,6 +100,7 @@ async fn main() -> Result<()> {
     )
     .await?;
     db::migrate(&pool).await?;
+    db::enforce_status_checks(&pool).await?;
     /* One-off, best-effort reconstruction of `payments.asset_issuer` for rows
     created before the column existed. Needs the accepted-asset allow-list, so
     it runs here rather than inside `migrate`. */
@@ -175,10 +176,6 @@ async fn main() -> Result<()> {
             .unwrap_or(DEFAULT_SHUTDOWN_GRACE_SECS),
     );
 
-    // One overall deadline covers both the HTTP drain and the worker drain, so
-    // the process can never overrun the orchestrator's stop grace period.
-    let deadline = tokio::time::Instant::now() + shutdown_grace;
-
     // Signal the workers at the same time as the HTTP graceful shutdown starts
     // so both drain in parallel rather than sequentially.
     let shutdown_tx_signal = shutdown_tx.clone();
@@ -208,10 +205,13 @@ async fn main() -> Result<()> {
         if let Err(e) = serve.await {
             warn!(error = %e, "HTTP server error during shutdown");
         }
-        drain.await;
+        // Start the worker deadline when shutdown begins, after the server has
+        // finished draining requests; startup uptime must not consume it.
+        let deadline = tokio::time::Instant::now() + shutdown_grace;
+        tokio::time::timeout_at(deadline, drain).await.is_ok()
     };
 
-    if tokio::time::timeout_at(deadline, shutdown).await.is_err() {
+    if !shutdown.await {
         let running: Vec<String> = health
             .snapshots()
             .into_iter()
