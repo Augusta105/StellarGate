@@ -441,6 +441,7 @@ fn api_v1(
                   own payment has no API key. See `payments::get_by_id`. */
                 .route("/{id}", get(payments::get_by_id)),
         )
+        // The test-delivery router lives at `/v1/webhooks/test` (issue #1144).
         .merge(webhooks)
 }
 /// Tag a response served from an unversioned path as deprecated.
