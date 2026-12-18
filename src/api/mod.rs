@@ -382,7 +382,8 @@ fn api_v1(
 
     let payments_authed = axum::Router::new()
         .route("/", authed(post(payments::create).get(payments::list)))
-        .route("/{id}/webhooks", authed(get(payments::list_webhooks)));
+        .route("/{id}/webhooks", authed(get(payments::list_webhooks)))
+        .route("/{id}/webhooks/{delivery_id}/acknowledge", authed(post(payments::acknowledge_webhook)));
 
     /* Redelivery gets its own sub-router so `merchant_redeliver_limit_middleware`
     (issue #468) applies only here, not to every authenticated payments route.
