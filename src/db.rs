@@ -827,9 +827,11 @@ pub async fn create_payment(pool: &Db, new: NewPayment<'_>) -> Result<Payment> {
     /* Compute the expiry as `now + ttl_secs` in SQLite so it shares the exact
     clock and RFC 3339 format as created_at. */
     let ttl_modifier = format!("{:+} seconds", new.ttl_secs);
-    sqlx::query(
+    let row = sqlx::query(
         "INSERT INTO payments (id, merchant_id, destination_address, memo, amount, asset, asset_issuer, webhook_url, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now',?))",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now',?))
+         RETURNING id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
+                   webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at",
     )
     .bind(new.id)
     .bind(new.merchant_id)
@@ -840,12 +842,10 @@ pub async fn create_payment(pool: &Db, new: NewPayment<'_>) -> Result<Payment> {
     .bind(new.asset_issuer)
     .bind(new.webhook_url)
     .bind(&ttl_modifier)
-    .execute(pool)
+    .fetch_one(pool)
     .await?;
 
-    get_payment(pool, new.id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Payment not found after insert"))
+    Ok(row_to_payment(&row))
 }
 
 /// Look up the payment id previously minted for `(merchant_id, key)`, if any.
