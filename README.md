@@ -1396,6 +1396,10 @@ When a payment reaches a terminal state, StellarGate POSTs a signed JSON event t
 | `payment.expired` | TTL elapsed with no payment |
 | `payment.unexpected` | Payment received after intent is already `completed` or `expired` (`delta` = the unexpected amount the merchant must refund) |
 
+Receivers should also accept unrecognized event names and safely ignore them
+after verifying the signature. This lets integrations tolerate future event
+types without treating a valid delivery as malformed.
+
 ### Payload detail
 
 `WEBHOOK_PAYLOAD_DETAIL` controls how much the body carries. HMAC signing

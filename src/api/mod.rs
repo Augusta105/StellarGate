@@ -182,19 +182,25 @@ async fn merchant_redeliver_limit_middleware(
     if let Err(not_until) = limiter.check() {
         let wait = not_until.wait_time_from(DefaultClock::default().now());
         let retry_after = retry_after_secs(wait);
-        return (
+        let quota = governor::Quota::per_second(
+            NonZeroU32::new(limit.requests_per_sec).expect("clamped to at least one"),
+        );
+        let reset = reset_secs(quota, 0, wait);
+        let mut response = (
             StatusCode::TOO_MANY_REQUESTS,
-            [(
-                header::RETRY_AFTER,
-                HeaderValue::from_str(&retry_after.to_string())
-                    .unwrap_or_else(|_| HeaderValue::from_static("1")),
-            )],
             Json(json!({
                 "error": "rate limit exceeded",
                 "code": "rate_limit_exceeded"
             })),
         )
             .into_response();
+        set_rate_limit_headers(response.headers_mut(), limit.requests_per_sec, 0, reset);
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_str(&retry_after.to_string())
+                .unwrap_or_else(|_| HeaderValue::from_static("1")),
+        );
+        return response;
     }
 
     next.run(req).await
