@@ -1378,6 +1378,13 @@ pub async fn record_forced_redeliver_outcome(
     Ok(())
 }
 
+/// Mark a failed webhook delivery as acknowledged so retention may compact it.
+pub async fn acknowledge_webhook_delivery(pool: &Db, payment_id: &str, delivery_id: &str) -> Result<bool> {
+    let result = sqlx::query("UPDATE webhook_deliveries SET acknowledged_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ? AND payment_id = ? AND status = 'failed' AND acknowledged_at IS NULL")
+        .bind(delivery_id).bind(payment_id).execute(pool).await?;
+    Ok(result.rows_affected() > 0)
+}
+
 /// Atomically claim a delivery row for sending (issue #993).
 ///
 /// Transitions `status` from `pending` or `failed` to `sending`, but only if
@@ -1567,9 +1574,10 @@ pub async fn latest_webhook_status_for_payments(
         "SELECT payment_id, status
            FROM webhook_deliveries AS wd
           WHERE payment_id IN ({placeholders})
-            AND created_at = (
-                  SELECT MAX(created_at) FROM webhook_deliveries
+            AND id = (
+                  SELECT id FROM webhook_deliveries
                    WHERE payment_id = wd.payment_id
+                   ORDER BY created_at DESC, id DESC LIMIT 1
                 )"
     );
     let mut q = sqlx::query(&sql);

@@ -737,6 +737,20 @@ pub async fn list_webhooks(
     })))
 }
 
+pub async fn acknowledge_webhook(
+    State(state): State<Arc<AppState>>,
+    Extension(AuthenticatedMerchant(merchant_id)): Extension<AuthenticatedMerchant>,
+    Path((payment_id, delivery_id)): Path<(String, String)>,
+) -> Result<Json<Value>, AppError> {
+    let payment = db::get_payment(&state.pool, &payment_id).await?
+        .filter(|p| p.merchant_id == merchant_id)
+        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "payment_not_found", "payment not found"))?;
+    if !db::acknowledge_webhook_delivery(&state.pool, &payment_id, &delivery_id).await? {
+        return Err(AppError::new(StatusCode::NOT_FOUND, "delivery_not_found", "failed delivery not found or already acknowledged"));
+    }
+    Ok(Json(json!({ "payment_id": payment.id, "delivery_id": delivery_id, "acknowledged": true })))
+}
+
 /// Query parameters accepted by `POST /payments/:id/webhooks/:delivery_id/redeliver`.
 /// `deny_unknown_fields` so a typo'd param is rejected rather than silently
 /// ignored — the same strictness applied to every other query string in the API.
