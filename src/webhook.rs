@@ -489,7 +489,7 @@ async fn redrive_one(state: &Arc<AppState>, delivery: db::WebhookDelivery) {
     }
 
     let event = delivery.event();
-    let attempt = delivery.attempts + 1;
+    let mut attempt = delivery.attempts + 1;
 
     let client = match safe_client(state, &delivery.url).await {
         Ok(c) => c,
@@ -534,6 +534,13 @@ async fn redrive_one(state: &Arc<AppState>, delivery: db::WebhookDelivery) {
                 .webhook_metrics
                 .record_latency_ms(start.elapsed().as_millis() as u64);
             "delivered"
+        }
+        Ok(resp) if resp.status().is_client_error() => {
+            warn!(delivery_id = %delivery.id, status = %resp.status(), %attempt, "redrive rejected permanently by receiver");
+            attempt = state.config.webhook_redrive_max_attempts as i64;
+            state.webhook_metrics.record_failed();
+            state.webhook_metrics.record_latency_ms(start.elapsed().as_millis() as u64);
+            "failed"
         }
         Ok(resp) => {
             warn!(delivery_id = %delivery.id, status = %resp.status(), %attempt, "redrive attempt rejected");
