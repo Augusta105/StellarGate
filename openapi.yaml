@@ -1375,11 +1375,14 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [network]
+                required: [network, network_passphrase]
                 properties:
                   network:
                     type: string
                     example: testnet
+                  network_passphrase:
+                    type: string
+                    example: Test SDF Network ; September 2015
 
   /assets:
     get:
