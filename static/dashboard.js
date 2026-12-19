@@ -2413,7 +2413,7 @@ import { sortPayments } from "./sort.js";
 
   /** Show the testnet badge when the gateway isn't on the public network (#812). */
   function loadNetworkBadge() {
-    fetch("/network")
+    fetch("/v1/network")
       .then(function (res) {
         return res.json();
       })

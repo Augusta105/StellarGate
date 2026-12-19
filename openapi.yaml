@@ -1364,10 +1364,32 @@ paths:
         "502":
           $ref: "#/components/responses/DeprecatedWebhookBadGateway"
 
-  /network:
+  /v1/network:
     get:
       operationId: getNetwork
       summary: Stellar network the gateway is configured for
+      responses:
+        "200":
+          description: Network identifier
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [network, network_passphrase]
+                properties:
+                  network:
+                    type: string
+                    example: testnet
+                  network_passphrase:
+                    type: string
+                    example: Test SDF Network ; September 2015
+
+  /network:
+    get:
+      operationId: getNetworkLegacy
+      summary: Stellar network the gateway is configured for (deprecated)
+      description: Deprecated alias of `GET /v1/network`.
+      deprecated: true
       responses:
         "200":
           description: Network identifier

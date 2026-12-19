@@ -219,8 +219,6 @@ pub fn router(state: Arc<AppState>) -> axum::Router {
     axum::Router::new()
         .route("/", get(root))
         .route("/health", get(health))
-        /* Public, unauthenticated (issue #812). */
-        .route("/network", get(network_info))
         .route("/ready", get(ready))
         /* Gated behind METRICS_TOKEN (issue #250) — unset by default, which
         denies every request rather than exposing auth/webhook counters
@@ -437,6 +435,9 @@ fn api_v1(
 
     axum::Router::new()
         .nest("/merchants", merchants)
+        /* Public, unauthenticated (issue #812). Inside `api_v1` so it is
+        reachable as `/v1/network` like every other contract route. */
+        .route("/network", get(network_info))
         .route("/assets", get(list_assets))
         .route("/status", get(status_info))
         .nest(
