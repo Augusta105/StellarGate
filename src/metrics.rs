@@ -258,6 +258,10 @@ struct HorizonMetricsInner {
     /// Age in seconds of the most recently processed Horizon payment record,
     /// as of the last poll or stream event. A store, not an accumulator.
     cursor_age_secs: AtomicU64,
+    /// Unclaimed claimable balances naming the gateway as claimant, as of the
+    /// last trustline/claimable-balance check. A store, not an accumulator
+    /// (issue #1181).
+    unclaimed_claimable_balances: AtomicU64,
 }
 
 impl HorizonMetrics {
@@ -265,6 +269,15 @@ impl HorizonMetrics {
         Self {
             inner: Arc::new(HorizonMetricsInner::default()),
         }
+    }
+
+    /// Store the current count of unclaimed claimable balances for the gateway.
+    pub fn set_unclaimed_claimable_balances(&self, count: u64) {
+        self.inner.unclaimed_claimable_balances.store(count, Ordering::Relaxed);
+    }
+
+    pub fn unclaimed_claimable_balances(&self) -> u64 {
+        self.inner.unclaimed_claimable_balances.load(Ordering::Relaxed)
     }
 
     /// Record one Horizon record skipped for having no transaction hash.
@@ -897,6 +910,16 @@ pub fn render(
     out.push_str(&format!(
         "stellargate_horizon_records_skipped_total{{reason=\"no_tx_hash\"}} {}\n",
         horizon.unhashed_records_skipped()
+    ));
+
+    // stellargate_horizon_unclaimed_claimable_balances — gauge (issue #1181)
+    out.push_str(
+        "# HELP stellargate_horizon_unclaimed_claimable_balances Unclaimed claimable balances naming the gateway as claimant. Funds sent this way never settle an intent.\n",
+    );
+    out.push_str("# TYPE stellargate_horizon_unclaimed_claimable_balances gauge\n");
+    out.push_str(&format!(
+        "stellargate_horizon_unclaimed_claimable_balances {}\n",
+        horizon.unclaimed_claimable_balances()
     ));
 
     // stellargate_tasks_* — background task health gauges and counters
