@@ -458,6 +458,7 @@ pub struct ListQuery {
     pub cursor: Option<String>,
     pub created_after: Option<String>,
     pub created_before: Option<String>,
+    pub webhook_status: Option<String>,
 }
 
 const DEFAULT_LIMIT: i64 = 20;
@@ -468,6 +469,9 @@ const MAX_LIMIT: i64 = 100;
 /// (`db::expire_overdue`). Nothing writes any other value, so anything else is
 /// a guaranteed-empty filter and is rejected as invalid.
 const VALID_STATUSES: [&str; 4] = ["pending", "completed", "underpaid", "expired"];
+/// Values of the `webhook_status` field the list response reports (see
+/// `attach_webhook_status`), and therefore the only ones worth filtering on.
+const VALID_WEBHOOK_STATUSES: [&str; 3] = ["delivered", "failing", "none"];
 
 pub async fn list(
     State(state): State<Arc<AppState>>,
@@ -483,6 +487,19 @@ pub async fn list(
                 "invalid status '{}'; valid: {}",
                 s,
                 VALID_STATUSES.join(", ")
+            ),
+        ));
+    }
+
+    if let Some(s) = &q.webhook_status
+        && !VALID_WEBHOOK_STATUSES.contains(&s.as_str())
+    {
+        return Err(AppError::bad_request(
+            "invalid_webhook_status",
+            format!(
+                "invalid webhook_status '{}'; valid: {}",
+                s,
+                VALID_WEBHOOK_STATUSES.join(", ")
             ),
         ));
     }
@@ -536,6 +553,7 @@ pub async fn list(
             q.status.as_deref(),
             created_after.as_deref(),
             created_before.as_deref(),
+            q.webhook_status.as_deref(),
             limit,
             Some((&cursor_ts, &cursor_id)),
         )
@@ -564,6 +582,7 @@ pub async fn list(
             q.status.as_deref(),
             created_after.as_deref(),
             created_before.as_deref(),
+            q.webhook_status.as_deref(),
             limit,
             offset,
         )

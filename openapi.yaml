@@ -884,6 +884,17 @@ paths:
             `2024-12-31T23:59:59Z`). UTC offsets are accepted and converted.
             Non-RFC-3339 values return `400 invalid_query`. A value earlier than
             `created_after` returns `400 invalid_range`.
+        - name: webhook_status
+          in: query
+          schema:
+            type: string
+            enum: [delivered, failing, none]
+          description: >-
+            Filter on the `webhook_status` each row reports: `delivered` (latest
+            delivery succeeded), `failing` (latest delivery has not succeeded,
+            including pending), or `none` (no webhook URL, or no delivery yet).
+            Applied in SQL, so pagination and `total` stay correct. Any other
+            value returns `400 invalid_webhook_status`.
         - name: include_total
           in: query
           schema:

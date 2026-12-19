@@ -905,16 +905,31 @@ pub async fn get_payment(pool: &Db, id: &str) -> Result<Option<Payment>> {
     Ok(row.as_ref().map(row_to_payment))
 }
 
+/// SQL predicate matching the `webhook_status` the list response reports for a
+/// payment: `none` when there is no webhook or no delivery yet, `delivered` when
+/// the latest delivery succeeded, `failing` otherwise. Bound as `?` twice (the
+/// null-check and the comparison), so callers pass the filter value twice.
+const WEBHOOK_STATUS_FILTER: &str = "(? IS NULL OR (
+           CASE WHEN payments.webhook_url IS NULL THEN 'none'
+                ELSE COALESCE((
+                    SELECT CASE WHEN wd.status = 'delivered' THEN 'delivered' ELSE 'failing' END
+                      FROM webhook_deliveries wd
+                     WHERE wd.payment_id = payments.id
+                     ORDER BY wd.created_at DESC, wd.id DESC LIMIT 1
+                ), 'none')
+           END) = ?)";
+
 pub async fn list_payments(
     pool: &Db,
     merchant_id: &str,
     status: Option<&str>,
     created_after: Option<&str>,
     created_before: Option<&str>,
+    webhook_status: Option<&str>,
     limit: i64,
     offset: i64,
 ) -> Result<(Vec<Payment>, i64)> {
-    let rows = sqlx::query(
+    let rows = sqlx::query(&format!(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
                 webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at
          FROM payments
@@ -922,8 +937,9 @@ pub async fn list_payments(
            AND (? IS NULL OR status = ?)
            AND (? IS NULL OR created_at >= ?)
            AND (? IS NULL OR created_at <= ?)
-         ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
-    )
+           AND {WEBHOOK_STATUS_FILTER}
+         ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+    ))
     .bind(merchant_id)
     .bind(status)
     .bind(status)
@@ -931,18 +947,21 @@ pub async fn list_payments(
     .bind(created_after)
     .bind(created_before)
     .bind(created_before)
+    .bind(webhook_status)
+    .bind(webhook_status)
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
     .await?;
 
-    let total: i64 = sqlx::query_scalar(
+    let total: i64 = sqlx::query_scalar(&format!(
         "SELECT COUNT(*) FROM payments
          WHERE merchant_id = ?
            AND (? IS NULL OR status = ?)
            AND (? IS NULL OR created_at >= ?)
-           AND (? IS NULL OR created_at <= ?)",
-    )
+           AND (? IS NULL OR created_at <= ?)
+           AND {WEBHOOK_STATUS_FILTER}"
+    ))
     .bind(merchant_id)
     .bind(status)
     .bind(status)
@@ -950,6 +969,8 @@ pub async fn list_payments(
     .bind(created_after)
     .bind(created_before)
     .bind(created_before)
+    .bind(webhook_status)
+    .bind(webhook_status)
     .fetch_one(pool)
     .await?;
 
@@ -962,11 +983,12 @@ pub async fn list_payments_keyset(
     status: Option<&str>,
     created_after: Option<&str>,
     created_before: Option<&str>,
+    webhook_status: Option<&str>,
     limit: i64,
     cursor: Option<(&str, &str)>,
 ) -> Result<Vec<Payment>> {
     let (cursor_ts, cursor_id) = cursor.unwrap_or(("9999-12-31T23:59:59Z", ""));
-    let rows = sqlx::query(
+    let rows = sqlx::query(&format!(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
                 webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at
          FROM payments
@@ -974,9 +996,10 @@ pub async fn list_payments_keyset(
            AND (? IS NULL OR status = ?)
            AND (? IS NULL OR created_at >= ?)
            AND (? IS NULL OR created_at <= ?)
+           AND {WEBHOOK_STATUS_FILTER}
            AND (? = '' OR created_at < ? OR (created_at = ? AND id < ?))
-         ORDER BY created_at DESC, id DESC LIMIT ?",
-    )
+         ORDER BY created_at DESC, id DESC LIMIT ?"
+    ))
     .bind(merchant_id)
     .bind(status)
     .bind(status)
@@ -984,6 +1007,8 @@ pub async fn list_payments_keyset(
     .bind(created_after)
     .bind(created_before)
     .bind(created_before)
+    .bind(webhook_status)
+    .bind(webhook_status)
     .bind(cursor_id)
     .bind(cursor_ts)
     .bind(cursor_ts)
