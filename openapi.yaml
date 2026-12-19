@@ -1994,11 +1994,13 @@ components:
         asset:
           type: string
           enum: [XLM, USDC]
-          default: XLM
           description: >-
-            Defaults to XLM when omitted. Because the default applies silently,
-            a misspelled field name (e.g. `assset`) would otherwise create an
-            XLM intent; it is rejected as unknown_field instead.
+            Optional. When omitted, the payment is created in the gateway's
+            first configured accepted asset (the first entry of
+            `ACCEPTED_ASSETS`), so a USDC-only gateway accepts requests that
+            leave this out. Pass `asset` explicitly if your gateway accepts
+            more than one asset. A misspelled field name (e.g. `assset`) is
+            rejected as unknown_field rather than silently defaulted.
         webhook_url:
           type: string
           format: uri
@@ -2079,6 +2081,14 @@ components:
             POST /v1/payments/webhooks/redeliver. A non-null value means
             somebody has acted on this failure, and the row returns to
             ordinary retention.
+        claimed_at:
+          type: [string, "null"]
+          format: date-time
+          description: >-
+            Set when a dispatcher claims the delivery for an in-flight attempt
+            and cleared when that attempt finishes. A `sending` row whose
+            claimed_at is old is a stale claim; compare it against the current
+            time to judge how long it has been stuck.
         created_at:
           type: string
           format: date-time

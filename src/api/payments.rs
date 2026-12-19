@@ -1,4 +1,4 @@
-use crate::{AppState, api::AuthenticatedMerchant, db, money};
+use crate::{AppState, api::AuthenticatedMerchant, config::AcceptedAsset, db, money};
 use axum::{
     Json,
     extract::{
@@ -176,13 +176,8 @@ where
 #[derive(Deserialize)]
 pub struct CreatePaymentRequest {
     pub amount: String,
-    #[serde(default = "default_asset")]
-    pub asset: String,
+    pub asset: Option<String>,
     pub webhook_url: Option<String>,
-}
-
-fn default_asset() -> String {
-    "XLM".into()
 }
 
 pub async fn create(
@@ -192,14 +187,21 @@ pub async fn create(
     headers: HeaderMap,
     JsonBody(body): JsonBody<CreatePaymentRequest>,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
-    let asset = body.asset.to_uppercase();
     let accepted = &state.config.accepted_assets;
+    /* When the client omits `asset`, default to the first configured accepted
+    asset rather than a hard-coded XLM: a USDC-only gateway must not reject a
+    request the client never made in XLM (issue #1186). */
+    let requested = body
+        .asset
+        .clone()
+        .or_else(|| accepted.first().map(|a| a.code.clone()))
+        .unwrap_or_default();
     /* Resolve the *whole* asset identity, not just the code: the issuer is
     persisted with the intent so the pair can be audited, reported to the
     merchant, and reconciled against an external ledger later (issue #223).
     Where the allow-list carries two entries for one code, the first wins —
     the same entry the previous code-only check would have accepted. */
-    let Some(accepted_asset) = accepted.iter().find(|a| a.code == asset) else {
+    let Some(accepted_asset) = resolve_accepted_asset(accepted, &requested) else {
         let codes = accepted
             .iter()
             .map(|a| a.code.as_str())
@@ -207,7 +209,7 @@ pub async fn create(
             .join(", ");
         return Err(AppError::bad_request(
             "unsupported_asset",
-            format!("unsupported asset '{}'; supported: {}", body.asset, codes),
+            format!("unsupported asset '{}'; supported: {}", requested, codes),
         ));
     };
     if !money::is_valid_amount(&body.amount) {
@@ -331,7 +333,7 @@ pub async fn create(
             destination_address: &state.config.gateway_public,
             memo: &memo,
             amount: &body.amount,
-            asset: &asset,
+            asset: &accepted_asset.code,
             asset_issuer: accepted_asset.issuer.as_deref(),
             webhook_url: body.webhook_url.as_deref(),
             ttl_secs: state.config.payment_ttl_secs as i64,
@@ -357,6 +359,27 @@ pub async fn create(
     );
 
     Ok((StatusCode::CREATED, Json(to_json_with_network(&payment, &state.config.network))))
+}
+
+/// Find the configured asset a client's `requested` code refers to.
+///
+/// Stellar asset codes are case-sensitive (`yUSDC` and `YUSDC` are different
+/// assets), so an exact match always wins. A case-insensitive match is only
+/// used as a fallback when it is unambiguous, so `usdc` still reaches a
+/// configured `USDC` without letting a lower-case code silently resolve to the
+/// wrong asset when two configured codes differ only by case.
+fn resolve_accepted_asset<'a>(
+    accepted: &'a [AcceptedAsset],
+    requested: &str,
+) -> Option<&'a AcceptedAsset> {
+    if let Some(exact) = accepted.iter().find(|a| a.code == requested) {
+        return Some(exact);
+    }
+    let mut folded = accepted.iter().filter(|a| a.code.eq_ignore_ascii_case(requested));
+    match (folded.next(), folded.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
 }
 
 /// `GET /payments/:id` — status for one payment.
@@ -941,6 +964,53 @@ mod tests {
             updated_at: "2024-01-01T00:00:00Z".into(),
             expires_at: "2024-01-01T01:00:00Z".into(),
         }
+    }
+
+    // ── Asset code resolution (issue #1185) ───────────────────────────────
+
+    fn asset(code: &str, issuer: Option<&str>) -> AcceptedAsset {
+        AcceptedAsset {
+            code: code.into(),
+            issuer: issuer.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn resolve_accepted_asset_matches_lower_case_code_exactly() {
+        let accepted = vec![asset("yUSDC", Some("GISSUER"))];
+        assert_eq!(
+            resolve_accepted_asset(&accepted, "yUSDC").map(|a| a.code.as_str()),
+            Some("yUSDC")
+        );
+    }
+
+    #[test]
+    fn resolve_accepted_asset_prefers_exact_case_over_fold() {
+        let accepted = vec![asset("USDC", Some("GA")), asset("usdc", Some("GB"))];
+        let hit = resolve_accepted_asset(&accepted, "usdc").unwrap();
+        assert_eq!(hit.code, "usdc");
+        assert_eq!(hit.issuer.as_deref(), Some("GB"));
+    }
+
+    #[test]
+    fn resolve_accepted_asset_folds_case_when_unambiguous() {
+        let accepted = vec![asset("USDC", Some("GA"))];
+        assert_eq!(
+            resolve_accepted_asset(&accepted, "usdc").map(|a| a.code.as_str()),
+            Some("USDC")
+        );
+    }
+
+    #[test]
+    fn resolve_accepted_asset_rejects_ambiguous_fold() {
+        let accepted = vec![asset("yUSDC", Some("GA")), asset("YUSDC", Some("GB"))];
+        assert!(resolve_accepted_asset(&accepted, "yusdc").is_none());
+    }
+
+    #[test]
+    fn resolve_accepted_asset_rejects_unknown_code() {
+        let accepted = vec![asset("yUSDC", Some("GA"))];
+        assert!(resolve_accepted_asset(&accepted, "EURC").is_none());
     }
 
     // ── SEP-7 URI building (issue #1012) ──────────────────────────────────
