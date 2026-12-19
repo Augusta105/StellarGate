@@ -330,7 +330,9 @@ pub async fn migrate(pool: &Db) -> Result<()> {
     Only the SHA-256 digest is stored; `prefix` keeps the first few characters
     of the raw key so an operator can tell two keys apart in a list without the
     secret being recoverable. `revoked_at` is a tombstone rather than a delete
-    so an audit trail survives revocation. */
+    so an audit trail survives revocation.
+
+    `scope` bounds what the key may do (see [`KeyScope`]). */
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS api_keys (
             id TEXT PRIMARY KEY,
@@ -338,6 +340,7 @@ pub async fn migrate(pool: &Db) -> Result<()> {
             key_hash TEXT NOT NULL UNIQUE,
             prefix TEXT NOT NULL,
             label TEXT,
+            scope TEXT NOT NULL DEFAULT 'write' CHECK (scope IN ('read', 'write')),
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
             last_used_at TEXT,
             revoked_at TEXT,
@@ -477,6 +480,21 @@ pub async fn migrate(pool: &Db) -> Result<()> {
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_idempotency_keys_created_at
          ON idempotency_keys(created_at)",
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    /* Idempotency keys for API key issuance, kept apart from the payment table
+    above because the value is a key id, not a payment id. Scoped per merchant
+    like payment keys. */
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS api_key_idempotency_keys (
+            merchant_id TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            key_id TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+            PRIMARY KEY (merchant_id, idempotency_key)
+        )",
     )
     .execute(&mut *tx)
     .await?;
@@ -2085,6 +2103,7 @@ pub struct ApiKeyInfo {
     pub id: String,
     pub prefix: String,
     pub label: Option<String>,
+    pub scope: KeyScope,
     pub created_at: String,
     pub last_used_at: Option<String>,
     pub revoked_at: Option<String>,
@@ -2115,6 +2134,34 @@ pub fn generate_api_key() -> (String, String) {
     (raw, prefix)
 }
 
+/// What an API key is allowed to do.
+///
+/// `Read` keys can call the GET routes only. `Write` keys can also create
+/// payments, acknowledge webhook deliveries and trigger redelivery or test
+/// sends. Keys default to `Write` so existing integrations keep working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyScope {
+    Read,
+    Write,
+}
+
+impl KeyScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeyScope::Read => "read",
+            KeyScope::Write => "write",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "read" => Some(KeyScope::Read),
+            "write" => Some(KeyScope::Write),
+            _ => None,
+        }
+    }
+}
+
 /// Store a new API key for a merchant. Only the digest is persisted.
 ///
 /// `expires_at` is a Unix timestamp (seconds, UTC); `None` means the key never
@@ -2140,8 +2187,114 @@ pub async fn create_api_key(
     .bind(label)
     .bind(expires_at)
     .execute(pool)
-    .await?;
-    Ok(id)
+    .await?
+    .rows_affected();
+    Ok((inserted > 0).then_some(id))
+}
+
+/// Outcome of an idempotent key issuance.
+#[derive(Debug)]
+pub enum IssuedKey {
+    /// A new key was minted; the caller holds its secret.
+    Created(String),
+    /// The idempotency key was already used; carries the earlier key's id.
+    /// No new secret was minted, so the caller never sees this one.
+    Replayed(String),
+    /// The merchant is at its active-key cap; nothing was minted or recorded.
+    LimitReached,
+}
+
+/// Issue a key under `(merchant_id, idempotency_key)`. The mapping row and the
+/// key row are written in one transaction, so a replay can never observe a
+/// mapping to a key that does not exist, and a lost race mints no second key.
+/// If the active-key cap is reached, the transaction is rolled back, so the
+/// idempotency key is not consumed and a retry can succeed once a key is revoked.
+pub async fn create_api_key_idempotent(
+    pool: &Db,
+    merchant_id: &str,
+    idempotency_key: &str,
+    raw_key: &str,
+    prefix: &str,
+    label: Option<&str>,
+    scope: KeyScope,
+    max_active: u32,
+) -> Result<IssuedKey> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut tx = pool.begin().await?;
+
+    let reserved = sqlx::query(
+        "INSERT INTO api_key_idempotency_keys (merchant_id, idempotency_key, key_id)
+         VALUES (?, ?, ?)
+         ON CONFLICT(merchant_id, idempotency_key) DO NOTHING",
+    )
+    .bind(merchant_id)
+    .bind(idempotency_key)
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    if reserved == 0 {
+        let existing: String = sqlx::query_scalar(
+            "SELECT key_id FROM api_key_idempotency_keys
+             WHERE merchant_id = ? AND idempotency_key = ?",
+        )
+        .bind(merchant_id)
+        .bind(idempotency_key)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.rollback().await?;
+        return Ok(IssuedKey::Replayed(existing));
+    }
+
+    let inserted = sqlx::query(
+        "INSERT INTO api_keys (id, merchant_id, key_hash, prefix, label, scope)
+         SELECT ?, ?, ?, ?, ?, ?
+          WHERE (SELECT COUNT(*) FROM api_keys
+                  WHERE merchant_id = ? AND revoked_at IS NULL) < ?",
+    )
+    .bind(&id)
+    .bind(merchant_id)
+    .bind(hash_api_key(raw_key))
+    .bind(prefix)
+    .bind(label)
+    .bind(scope.as_str())
+    .bind(merchant_id)
+    .bind(i64::from(max_active))
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    if inserted == 0 {
+        tx.rollback().await?;
+        return Ok(IssuedKey::LimitReached);
+    }
+
+    tx.commit().await?;
+    Ok(IssuedKey::Created(id))
+}
+
+/// Fetch one key's metadata for a merchant. Never returns the secret.
+pub async fn get_api_key_info(pool: &Db, merchant_id: &str, key_id: &str) -> Result<Option<ApiKeyInfo>> {
+    let row: Option<(String, String, Option<String>, String, String, Option<String>, Option<String>)> =
+        sqlx::query_as(
+            "SELECT id, prefix, label, scope, created_at, last_used_at, revoked_at
+               FROM api_keys WHERE merchant_id = ? AND id = ?",
+        )
+        .bind(merchant_id)
+        .bind(key_id)
+        .fetch_optional(pool)
+        .await?;
+
+    Ok(row.map(|(id, prefix, label, scope, created_at, last_used_at, revoked_at)| ApiKeyInfo {
+        id,
+        prefix,
+        label,
+        scope: KeyScope::parse(&scope).unwrap_or(KeyScope::Write),
+        created_at,
+        last_used_at,
+        revoked_at,
+    }))
 }
 
 /// Resolve a raw API key to its merchant, rejecting revoked and expired keys.
@@ -2151,7 +2304,7 @@ pub async fn create_api_key(
 /// update, so touching it unconditionally would put a write in the path of
 /// every read. Minute granularity is plenty to spot a key that has gone quiet
 /// or one that is being used when it should not be.
-pub async fn find_merchant_by_key(pool: &Db, raw_key: &str) -> Result<Option<String>> {
+pub async fn authenticate_key(pool: &Db, raw_key: &str) -> Result<Option<(String, KeyScope)>> {
     let hash = hash_api_key(raw_key);
 
     let row: Option<(String, String)> = sqlx::query_as(
@@ -2164,9 +2317,12 @@ pub async fn find_merchant_by_key(pool: &Db, raw_key: &str) -> Result<Option<Str
     .fetch_optional(pool)
     .await?;
 
-    let Some((key_id, merchant_id)) = row else {
+    let Some((key_id, merchant_id, scope)) = row else {
         return Ok(None);
     };
+    // The CHECK constraint guarantees a valid value. Fail closed to `Read` if
+    // that ever stops holding, so an unknown value can never grant writes.
+    let scope = KeyScope::parse(&scope).unwrap_or(KeyScope::Read);
 
     /* The last_used_at write is a best-effort activity marker (at most once a
     minute). If it fails — SQLITE_BUSY under write contention, a momentarily
@@ -2186,7 +2342,7 @@ pub async fn find_merchant_by_key(pool: &Db, raw_key: &str) -> Result<Option<Str
         tracing::warn!(key_id = %key_id, error = %e, "failed to update last_used_at; ignoring");
     }
 
-    Ok(Some(merchant_id))
+    Ok(Some((merchant_id, scope)))
 }
 
 /// Every key issued to a merchant, newest first, including revoked ones so the
@@ -2198,6 +2354,7 @@ pub async fn list_api_keys(pool: &Db, merchant_id: &str) -> Result<Vec<ApiKeyInf
         String,
         String,
         Option<String>,
+        String,
         String,
         Option<String>,
         Option<String>,
@@ -2452,7 +2609,8 @@ mod tests {
         let (raw2, prefix2) = generate_api_key();
         create_api_key(&pool, "m1", &raw2, &prefix2, None, None)
             .await
-            .expect("creating a second API key for the merchant should succeed");
+            .expect("creating a second API key for the merchant should succeed")
+            .expect("the merchant is under the cap, so the key should be inserted");
 
         assert_eq!(
             find_merchant_by_key(&pool, &raw)

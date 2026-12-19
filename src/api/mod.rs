@@ -69,6 +69,12 @@ const MAX_BODY_BYTES: usize = 256 * 1024;
 #[derive(Clone)]
 pub struct AuthenticatedMerchant(pub String);
 
+/// The scope of the key that authenticated the request. Inserted by
+/// `auth_middleware` alongside [`AuthenticatedMerchant`]; read by
+/// `require_write_scope`.
+#[derive(Clone, Copy)]
+pub struct AuthenticatedKeyScope(pub db::KeyScope);
+
 /// Maximum number of distinct IP+bucket keys tracked at once.
 /// Once this is reached, moka evicts the least-recently-used entry,
 /// bounding resident memory regardless of key cardinality.
@@ -257,6 +263,9 @@ pub fn router(state: Arc<AppState>) -> axum::Router {
         .layer(TraceLayer::new_for_http())
         .layer(SetRequestIdLayer::x_request_id(MakeValidatedRequestId))
         .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
+        /* Outside the limit layer so it sees the bare 413 that tower-http
+        returns for an oversized Content-Length, before any handler runs. */
+        .layer(middleware::from_fn(payload_too_large_json))
         .layer(middleware::from_fn_with_state(
             rate_limit,
             rate_limit_middleware,
@@ -366,6 +375,7 @@ fn api_v1(
     below — a 405 on a known path stays a 405 rather than becoming a 401. */
     let admin_layer = || middleware::from_fn_with_state(state.clone(), require_admin_secret);
     let auth_layer = || middleware::from_fn_with_state(state.clone(), auth_middleware);
+    let write_scope = || middleware::from_fn(require_write_scope);
     let merchants = axum::Router::new()
         .route("/", post(provision_merchant).route_layer(admin_layer()))
         .route(
@@ -399,8 +409,14 @@ fn api_v1(
         ))
     };
 
+    /* Write routes also carry `require_write_scope`, placed below the auth
+    layer so it sees the key scope. A read-only key on one of these gets 403
+    before the handler runs; GET routes accept any valid key. */
     let payments_authed = axum::Router::new()
-        .route("/", authed(post(payments::create).get(payments::list)))
+        .route(
+            "/",
+            authed(post(payments::create).route_layer(write_scope()).get(payments::list)),
+        )
         .route("/{id}/webhooks", authed(get(payments::list_webhooks)))
         .route("/{id}/transactions", authed(get(payments::list_transactions)))
         .route("/{id}/webhooks/{delivery_id}/acknowledge", authed(post(payments::acknowledge_webhook)));
@@ -421,6 +437,7 @@ fn api_v1(
                 merchant_redeliver_limit.clone(),
                 merchant_redeliver_limit_middleware,
             ))
+            .route_layer(write_scope())
             .route_layer(auth_layer()),
     );
 
@@ -434,6 +451,7 @@ fn api_v1(
                 merchant_redeliver_limit,
                 merchant_redeliver_limit_middleware,
             ))
+            .route_layer(write_scope())
             .route_layer(auth_layer()),
     );
 
@@ -530,12 +548,13 @@ async fn auth_middleware(
             .into_response();
     };
 
-    match db::find_merchant_by_key(&state.pool, &key).await {
-        Ok(Some(merchant_id)) => {
+    match db::authenticate_key(&state.pool, &key).await {
+        Ok(Some((merchant_id, scope))) => {
             tracing::debug!(%source_ip, %merchant_id, "auth succeeded");
             state.auth_metrics.record_success();
             req.extensions_mut()
                 .insert(AuthenticatedMerchant(merchant_id));
+            req.extensions_mut().insert(AuthenticatedKeyScope(scope));
             next.run(req).await
         }
         Ok(None) => {
@@ -784,6 +803,14 @@ async fn issue_api_key(
     let actor = admin_actor(&req);
     let content_type = req.headers().get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok()).unwrap_or("");
+    /* Optional Idempotency-Key, scoped per merchant. An empty value is absent. */
+    let idempotency_key = req
+        .headers()
+        .get("Idempotency-Key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_owned);
     let bytes = to_bytes(req.into_body(), MAX_BODY_BYTES)
         .await
         .map_err(|_| AppError::bad_request("invalid_request", "invalid request body"))?;
@@ -849,16 +876,18 @@ async fn issue_api_key(
         outcome = "issued",
         %merchant_id,
         %key_id,
-        "api key issued"
+        "api key issue replayed by idempotency key"
     );
 
     Ok((
-        StatusCode::CREATED,
+        StatusCode::OK,
         Json(json!({
-            "key_id": key_id,
-            "api_key": raw_key,
-            "prefix": prefix,
-            "label": label,
+            "key_id": info.id,
+            "prefix": info.prefix,
+            "label": info.label,
+            "scope": info.scope.as_str(),
+            "replayed": true,
+            "revoke_if_secret_not_received": true,
         })),
     ))
 }
@@ -886,6 +915,7 @@ async fn list_api_keys(
             "key_id": k.id,
             "prefix": k.prefix,
             "label": k.label,
+            "scope": k.scope.as_str(),
             "created_at": k.created_at,
             "last_used_at": k.last_used_at,
             "revoked_at": k.revoked_at,
@@ -1636,6 +1666,24 @@ async fn not_found() -> impl IntoResponse {
     )
 }
 
+/// Replace tower-http's plain-text `413` (from `RequestBodyLimitLayer`) with
+/// the standard `{"error", "code"}` envelope. Only the status is inspected, so
+/// any other 413 would be rewritten too; no handler here returns one.
+async fn payload_too_large_json(req: Request, next: Next) -> Response {
+    let res = next.run(req).await;
+    if res.status() != StatusCode::PAYLOAD_TOO_LARGE {
+        return res;
+    }
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Json(json!({
+            "error": "request body exceeds the maximum allowed size",
+            "code": "payload_too_large",
+        })),
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1965,6 +2013,7 @@ mod tests {
             fiat_rates: Vec::new(),
             rate_limit_requests_per_sec: 1000,
             db_pool_max_connections: 5,
+            max_active_api_keys_per_merchant: 10,
             db_busy_timeout_ms: 5000,
             cors_allowed_origins: vec![],
             listener_mode: ListenerMode::Poll,
@@ -2038,6 +2087,24 @@ mod tests {
         assert_eq!(res.header("x-content-type-options"), "nosniff");
         assert_eq!(res.header("referrer-policy"), "no-referrer");
         assert_eq!(res.header("cache-control"), "no-store");
+    }
+
+    /// An oversized body is rejected by `RequestBodyLimitLayer` before routing,
+    /// so it must still come back in the JSON error envelope.
+    #[tokio::test]
+    async fn oversized_body_returns_json_envelope() {
+        let state = header_test_state("testnet").await;
+        let server = TestServer::new(router(state));
+
+        let res = server
+            .post("/v1/webhooks/test")
+            .content_type("application/json")
+            .bytes(vec![b' '; MAX_BODY_BYTES + 1].into())
+            .await;
+        res.assert_status(StatusCode::PAYLOAD_TOO_LARGE);
+        let body: Value = res.json();
+        assert_eq!(body["code"], "payload_too_large");
+        assert!(body["error"].is_string());
     }
 
     #[tokio::test]

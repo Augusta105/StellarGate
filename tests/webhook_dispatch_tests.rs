@@ -58,6 +58,7 @@ fn make_config(webhook_secret: &str, retry_attempts: u32) -> Config {
         // depend on relaxed API rate limits.
         rate_limit_requests_per_sec: 1,
         db_pool_max_connections: 10,
+        max_active_api_keys_per_merchant: 10,
         db_busy_timeout_ms: 5000,
         admin_provisioning_secret: String::new(),
         admin_tokens: Vec::new(),

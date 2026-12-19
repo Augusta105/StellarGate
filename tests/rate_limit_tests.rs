@@ -48,6 +48,7 @@ fn make_config(rate_limit_requests_per_sec: u32) -> Config {
         fiat_rates: Vec::new(),
         rate_limit_requests_per_sec,
         db_pool_max_connections: 10,
+        max_active_api_keys_per_merchant: 10,
         db_busy_timeout_ms: 5000,
         cors_allowed_origins: vec![],
         listener_mode: ListenerMode::Poll,
