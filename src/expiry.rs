@@ -133,6 +133,7 @@ pub(crate) mod tests {
             // Allow loopback targets so tests can dispatch to a wiremock server.
             webhook_allow_private_targets: webhook_url_allowed,
             admin_provisioning_secret: String::new(),
+            admin_tokens: Vec::new(),
             metrics_token: String::new(),
             request_timeout_secs: 30,
             stream_idle_timeout_secs: 30,

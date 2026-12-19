@@ -71,6 +71,7 @@ fn make_config(horizon_url: &str) -> Config {
         db_pool_max_connections: 10,
         db_busy_timeout_ms: 5000,
         admin_provisioning_secret: String::new(),
+        admin_tokens: Vec::new(),
         metrics_token: String::new(),
         request_timeout_secs: 30,
         stream_idle_timeout_secs: 30,

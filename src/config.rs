@@ -95,6 +95,14 @@ impl AcceptedAsset {
     }
 }
 
+/// One named operator credential from `ADMIN_TOKENS`. Only the SHA-256 digest
+/// of the token is kept, so the configuration never holds a usable secret.
+#[derive(Clone)]
+pub struct AdminToken {
+    pub name: String,
+    pub sha256: [u8; 32],
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub port: u16,
@@ -215,6 +223,11 @@ pub struct Config {
     /// `POST /merchants`. Empty disables provisioning entirely — the endpoint
     /// rejects every request rather than falling back to an open default.
     pub admin_provisioning_secret: String,
+    /// Named per-operator admin credentials from `ADMIN_TOKENS`. A request whose
+    /// `X-Admin-Secret` matches one of these digests is attributed to that
+    /// operator's name in audit logs. Removing an entry revokes that operator
+    /// (takes effect on restart).
+    pub admin_tokens: Vec<AdminToken>,
     /// Shared bearer token required (via `Authorization: Bearer <token>`) to
     /// call `GET /metrics`. Empty disables scraping entirely — the endpoint
     /// rejects every request rather than exposing webhook/auth counters to
@@ -325,6 +338,8 @@ impl Config {
 
         let admin_provisioning_secret =
             Self::validate_admin_secret(std::env::var("ADMIN_PROVISIONING_SECRET"))?;
+        let admin_tokens =
+            Self::parse_admin_tokens(&std::env::var("ADMIN_TOKENS").unwrap_or_default())?;
         let metrics_token = Self::validate_metrics_token(std::env::var("METRICS_TOKEN"))?;
 
         let poll_interval_secs: u64 = parse_env("POLL_INTERVAL_SECS", 10)?;
@@ -396,6 +411,7 @@ impl Config {
             )?,
             webhook_allow_private_targets,
             admin_provisioning_secret,
+            admin_tokens,
             metrics_token,
             request_timeout_secs: parse_env("REQUEST_TIMEOUT_SECS", 30)?,
             stream_idle_timeout_secs: parse_env("STREAM_IDLE_TIMEOUT_SECS", 30)?,
@@ -781,6 +797,50 @@ impl Config {
         Ok(secret)
     }
 
+    /// Parse `ADMIN_TOKENS` (per-operator admin credentials).
+    ///
+    /// Format: `name:<sha256-hex>[,name:<sha256-hex>...]`. Generate a digest
+    /// with `printf %s "$TOKEN" | sha256sum`. Unset or empty means no named
+    /// operators. Names must be unique and use `[A-Za-z0-9._-]`.
+    fn parse_admin_tokens(raw: &str) -> Result<Vec<AdminToken>> {
+        let mut tokens: Vec<AdminToken> = Vec::new();
+        for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            let (name, digest) = entry.split_once(':').ok_or_else(|| {
+                anyhow::anyhow!("ADMIN_TOKENS entries must have the form `name:<sha256-hex>`")
+            })?;
+            let name = name.trim();
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                return Err(anyhow::anyhow!(
+                    "ADMIN_TOKENS operator names must be non-empty and use only letters, digits, '_', '-' or '.'"
+                ));
+            }
+            let sha256: [u8; 32] = hex::decode(digest.trim())
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "ADMIN_TOKENS entry for operator `{}` must carry a 64-character hex SHA-256 digest",
+                        name
+                    )
+                })?;
+            if tokens.iter().any(|t| t.name == name) {
+                return Err(anyhow::anyhow!(
+                    "ADMIN_TOKENS operator `{}` is listed more than once",
+                    name
+                ));
+            }
+            tokens.push(AdminToken {
+                name: name.to_string(),
+                sha256,
+            });
+        }
+        Ok(tokens)
+    }
+
     /// Validate `METRICS_TOKEN`. Mirrors [`Self::validate_admin_secret`]: an
     /// unset/empty value disables `GET /metrics` entirely (every scrape gets
     /// `401`) rather than falling back to the previously-open default
@@ -899,6 +959,10 @@ impl std::fmt::Debug for Config {
                 &self.webhook_allow_private_targets,
             )
             .field("admin_provisioning_secret", &"***")
+            .field(
+                "admin_tokens",
+                &self.admin_tokens.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            )
             .field("metrics_token", &"***")
             .field("request_timeout_secs", &self.request_timeout_secs)
             .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
@@ -1126,6 +1190,7 @@ mod tests {
             listener_mode: ListenerMode::Stream,
             webhook_allow_private_targets: false,
             admin_provisioning_secret: "admin-super-secret".into(),
+            admin_tokens: Vec::new(),
             metrics_token: "metrics-super-secret".into(),
             request_timeout_secs: 30,
             stream_idle_timeout_secs: 30,
@@ -1611,6 +1676,7 @@ mod tests {
             listener_mode: ListenerMode::Stream,
             webhook_allow_private_targets: false,
             admin_provisioning_secret: String::new(),
+            admin_tokens: Vec::new(),
             metrics_token: String::new(),
             request_timeout_secs: 30,
             stream_idle_timeout_secs: 30,
@@ -2478,6 +2544,51 @@ mod tests {
                 );
             },
         );
+    }
+
+    // ── per-operator ADMIN_TOKENS ─────────────────────────────────────────────
+
+    const ALICE_DIGEST: &str =
+        "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b";
+    const BOB_DIGEST: &str = "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b";
+
+    #[test]
+    fn admin_tokens_unset_yields_no_operators() {
+        assert!(Config::parse_admin_tokens("").unwrap().is_empty());
+        assert!(Config::parse_admin_tokens(" , ").unwrap().is_empty());
+    }
+
+    #[test]
+    fn admin_tokens_parses_named_digests() {
+        let raw = format!("alice:{ALICE_DIGEST}, bob:{}", BOB_DIGEST.to_uppercase());
+        let tokens = Config::parse_admin_tokens(&raw).expect("valid ADMIN_TOKENS should parse");
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens[0].name, "alice");
+        assert_eq!(tokens[1].name, "bob");
+        assert_eq!(tokens[1].sha256[0], 0x6b);
+    }
+
+    #[test]
+    fn admin_tokens_rejects_malformed_entries() {
+        for raw in [
+            "alice".to_string(),
+            format!(":{ALICE_DIGEST}"),
+            format!("al ice:{ALICE_DIGEST}"),
+            "alice:not-hex".to_string(),
+            "alice:abcd".to_string(),
+        ] {
+            assert!(
+                Config::parse_admin_tokens(&raw).is_err(),
+                "{raw:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn admin_tokens_rejects_duplicate_operator_names() {
+        let raw = format!("alice:{ALICE_DIGEST},alice:{BOB_DIGEST}");
+        let err = Config::parse_admin_tokens(&raw).unwrap_err().to_string();
+        assert!(err.contains("alice"), "error should name the operator; got: {err}");
     }
 
     // ── issue #250: METRICS_TOKEN validation ───────────────────────────────────

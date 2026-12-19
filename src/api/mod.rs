@@ -552,19 +552,34 @@ async fn auth_middleware(
     }
 }
 
-/// Guards `POST /merchants` with a shared admin secret sent via the
-/// `X-Admin-Secret` header. An unset `ADMIN_PROVISIONING_SECRET` disables
-/// provisioning entirely rather than leaving the endpoint open.
+/// The operator a request authenticated as, set by `require_admin_secret` and
+/// read by the admin handlers so audit logs name the person, not a shared role.
+#[derive(Clone)]
+struct AdminActor(String);
+
+/// The `actor` recorded in audit logs for an admin request.
+fn admin_actor(req: &Request) -> String {
+    req.extensions()
+        .get::<AdminActor>()
+        .map_or_else(|| "unknown".to_string(), |a| a.0.clone())
+}
+
+/// Guards the admin routes with an operator credential sent via the
+/// `X-Admin-Secret` header. The value may be a named `ADMIN_TOKENS` entry
+/// (its name becomes the audit `actor`) or the legacy shared
+/// `ADMIN_PROVISIONING_SECRET` (actor `admin`). With neither configured,
+/// provisioning is disabled rather than left open.
 async fn require_admin_secret(
     State(state): State<Arc<AppState>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> axum::response::Response {
     let configured = &state.config.admin_provisioning_secret;
+    let tokens = &state.config.admin_tokens;
 
-    // An empty configured secret means provisioning is disabled — reject
+    // No credential configured at all means provisioning is disabled — reject
     // immediately without touching any caller-supplied value (issue #244).
-    if configured.is_empty() {
+    if configured.is_empty() && tokens.is_empty() {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "merchant provisioning is disabled", "code": "provisioning_disabled" })),
@@ -592,19 +607,33 @@ async fn require_admin_secret(
     // fixed-length byte arrays; `==` on `[u8; 32]` uses a fixed-time
     // comparison in the standard library, removing the oracle. Salting is
     // unnecessary here — we are comparing a caller-supplied value against a
-    // configured secret, not storing a password.
+    // configured secret, not storing a password. Named tokens are stored as
+    // digests already, so the caller's digest is matched against each of them.
     use sha2::{Digest, Sha256};
     let provided_digest = Sha256::digest(provided.as_bytes());
-    let configured_digest = Sha256::digest(configured.as_bytes());
 
-    if provided_digest != configured_digest {
+    let actor = if let Some(token) = tokens
+        .iter()
+        .find(|t| t.sha256.as_slice() == provided_digest.as_slice())
+    {
+        Some(token.name.clone())
+    } else if !configured.is_empty()
+        && provided_digest == Sha256::digest(configured.as_bytes())
+    {
+        Some("admin".to_string())
+    } else {
+        None
+    };
+
+    let Some(actor) = actor else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "missing or invalid admin secret", "code": "unauthorized" })),
         )
             .into_response();
-    }
+    };
 
+    req.extensions_mut().insert(AdminActor(actor));
     next.run(req).await
 }
 
@@ -671,6 +700,7 @@ async fn provision_merchant(
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     let source_ip = client_ip_key(&req_parts, &state.config.trusted_proxy_cidrs);
     let request_id = request_id(req_parts.headers());
+    let actor = admin_actor(&req_parts);
 
     let merchant_id = uuid::Uuid::new_v4().to_string();
     let (raw_key, prefix) = db::generate_api_key();
@@ -690,7 +720,7 @@ async fn provision_merchant(
     tracing::info!(
         audit = true,
         action = "merchant.provision",
-        actor = "admin",
+        actor = %actor,
         outcome = "created",
         %merchant_id,
         %key_id,
@@ -727,6 +757,7 @@ async fn issue_api_key(
         ));
     }
 
+    let actor = admin_actor(&req);
     let content_type = req.headers().get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok()).unwrap_or("");
     let bytes = to_bytes(req.into_body(), MAX_BODY_BYTES)
@@ -767,7 +798,7 @@ async fn issue_api_key(
     tracing::info!(
         audit = true,
         action = "api_key.issue",
-        actor = "admin",
+        actor = %actor,
         outcome = "issued",
         %merchant_id,
         %key_id,
@@ -834,6 +865,7 @@ async fn revoke_api_key(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("-")
         .to_string();
+    let actor = admin_actor(&req_parts);
 
     if !db::merchant_exists(&state.pool, &merchant_id).await? {
         return Err(AppError::not_found(
@@ -854,7 +886,7 @@ async fn revoke_api_key(
             tracing::warn!(
                 audit = true,
                 action = "api_key.revoke",
-                actor = "admin",
+                actor = %actor,
                 outcome = "revoked",
                 %merchant_id,
                 %key_id,
@@ -1864,6 +1896,7 @@ mod tests {
             listener_mode: ListenerMode::Poll,
             webhook_allow_private_targets: false,
             admin_provisioning_secret: String::new(),
+            admin_tokens: Vec::new(),
             metrics_token: String::new(),
             request_timeout_secs: 30,
             stream_idle_timeout_secs: 30,

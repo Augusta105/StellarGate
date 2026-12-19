@@ -52,6 +52,7 @@ fn make_config() -> Config {
         listener_mode: ListenerMode::Poll,
         webhook_allow_private_targets: false,
         admin_provisioning_secret: TEST_ADMIN_SECRET.into(),
+        admin_tokens: Vec::new(),
         metrics_token: TEST_METRICS_TOKEN.into(),
         request_timeout_secs: 30,
         stream_idle_timeout_secs: 30,
