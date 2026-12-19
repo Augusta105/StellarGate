@@ -79,7 +79,11 @@ pub async fn migrate(pool: &Db) -> Result<()> {
             paid_amount TEXT,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
             updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
-            expires_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now','+1 hour'))
+            expires_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now','+1 hour')),
+            price_currency TEXT,
+            price_amount TEXT,
+            quote_rate TEXT,
+            quoted_at TEXT
         )",
     )
     .execute(&mut *tx)
@@ -126,6 +130,32 @@ pub async fn migrate(pool: &Db) -> Result<()> {
         sqlx::query("ALTER TABLE payments ADD COLUMN asset_issuer TEXT")
             .execute(&mut *tx)
             .await?;
+    }
+
+    /* A fiat-priced intent (`price` on POST /payments) records the quote it was
+    priced at: the fiat currency and amount, the rate used, and when it was
+    taken. Its expiry is the intent's own `expires_at`, so the quote lapses with
+    the TTL. All four are nullable: NULL means the intent was created with an
+    on-chain `amount` and has no quote. */
+    for (column, decl) in [
+        ("price_currency", "TEXT"),
+        ("price_amount", "TEXT"),
+        ("quote_rate", "TEXT"),
+        ("quoted_at", "TEXT"),
+    ] {
+        let present: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('payments') WHERE name = ?",
+        )
+        .bind(column)
+        .fetch_one(&mut *tx)
+        .await?;
+        if present == 0 {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE payments ADD COLUMN {column} {decl}"
+            )))
+            .execute(&mut *tx)
+            .await?;
+        }
     }
 
     /* idx_payments_memo duplicates the automatic unique index SQLite creates for
@@ -487,6 +517,25 @@ pub async fn migrate(pool: &Db) -> Result<()> {
     .execute(&mut *tx)
     .await?;
 
+    /* Extra `(asset, amount)` pairs a multi-asset intent accepts (issue #1204).
+    Every pair of such an intent is stored here, in the order the merchant
+    listed them, including the first one, which is also mirrored into
+    `payments` for single-asset readers. Intents created with a single asset
+    have no rows here. Like `processed_transactions`, rows are not keyed by a
+    foreign key, so rebuilding `payments` cannot cascade-delete them. */
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS payment_alternatives (
+            payment_id TEXT NOT NULL,
+            asset TEXT NOT NULL,
+            asset_issuer TEXT,
+            amount TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            PRIMARY KEY (payment_id, asset, asset_issuer)
+        )",
+    )
+    .execute(&mut *tx)
+    .await?;
+
     /* Migration: add `operation_index` to existing databases that were created
     before issue #613 was fixed. SQLite forbids a non-constant DEFAULT on
     ALTER TABLE ADD COLUMN, but 0 is a constant and correct: every row written
@@ -599,7 +648,11 @@ const PAYMENTS_REBUILD_DDL: &str = "CREATE TABLE payments (
             paid_amount TEXT,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
             updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
-            expires_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now','+1 hour'))
+            expires_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now','+1 hour')),
+            price_currency TEXT,
+            price_amount TEXT,
+            quote_rate TEXT,
+            quoted_at TEXT
         )";
 
 /// Final DDL for `webhook_deliveries`, used when rebuilding a table created
@@ -794,6 +847,15 @@ pub struct Payment {
     pub updated_at: String,
     /// When this intent stops being `pending` and is swept to `expired`.
     pub expires_at: String,
+    /// Fiat currency the intent was priced in, when created with `price`.
+    pub price_currency: Option<String>,
+    /// The fiat amount the intent was priced at, when created with `price`.
+    pub price_amount: Option<String>,
+    /// Fiat per one unit of `asset` used to convert `price_amount` into
+    /// `amount`, when created with `price`.
+    pub quote_rate: Option<String>,
+    /// When the quote was taken, when created with `price`.
+    pub quoted_at: Option<String>,
 }
 
 fn row_to_payment(row: &sqlx::sqlite::SqliteRow) -> Payment {
@@ -812,6 +874,10 @@ fn row_to_payment(row: &sqlx::sqlite::SqliteRow) -> Payment {
         created_at: normalize_ts(&row.get::<String, _>("created_at")),
         updated_at: normalize_ts(&row.get::<String, _>("updated_at")),
         expires_at: normalize_ts(&row.get::<String, _>("expires_at")),
+        price_currency: row.get("price_currency"),
+        price_amount: row.get("price_amount"),
+        quote_rate: row.get("quote_rate"),
+        quoted_at: row.get::<Option<String>, _>("quoted_at").map(|t| normalize_ts(&t)),
     }
 }
 
@@ -833,7 +899,51 @@ pub struct NewPayment<'a> {
     pub ttl_secs: i64,
 }
 
+/// The fiat quote an intent was priced at, persisted alongside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaymentQuote {
+    /// Fiat currency code, e.g. `USD`.
+    pub currency: String,
+    /// The fiat amount being charged, e.g. `10.00`.
+    pub price_amount: String,
+    /// Fiat per one unit of the intent's asset, e.g. `0.12`.
+    pub rate: String,
+}
+
 pub async fn create_payment(pool: &Db, new: NewPayment<'_>) -> Result<Payment> {
+    create_payment_quoted(pool, new, None).await
+}
+
+/// [`create_payment`], additionally recording the fiat `quote` the intent's
+/// `amount` was derived from. `quoted_at` is stamped by SQLite at insert time,
+/// on the same clock as `created_at`.
+pub async fn create_payment_quoted(
+    pool: &Db,
+    new: NewPayment<'_>,
+    quote: Option<&PaymentQuote>,
+) -> Result<Payment> {
+    create_payment_with_pairs(pool, new, quote, &[]).await
+}
+
+/// One `(asset, amount)` pair an intent accepts (issue #1204).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedPair {
+    pub asset: String,
+    /// Issuer of `asset`, or `None` for the native asset.
+    pub asset_issuer: Option<String>,
+    pub amount: String,
+}
+
+/// [`create_payment_quoted`], additionally recording every pair in `pairs` as an
+/// acceptable payment for the intent. When `pairs` is non-empty, the first
+/// pair must be the one in `new` (it is also the intent's primary asset). The
+/// intent and its pairs are inserted in one transaction.
+pub async fn create_payment_with_pairs(
+    pool: &Db,
+    new: NewPayment<'_>,
+    quote: Option<&PaymentQuote>,
+    pairs: &[AcceptedPair],
+) -> Result<Payment> {
     /* Canonicalize the amount: parse to stroops, then convert back to the
     canonical string representation. This ensures "10.00", "10.0", and "10"
     all serialize identically, eliminating spurious string-based comparisons
@@ -913,7 +1023,8 @@ pub async fn save_idempotency_key(
 pub async fn get_payment(pool: &Db, id: &str) -> Result<Option<Payment>> {
     let row = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at
+                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                price_currency, price_amount, quote_rate, quoted_at
          FROM payments WHERE id = ?",
     )
     .bind(id)
@@ -946,10 +1057,12 @@ pub async fn list_payments(
     webhook_status: Option<&str>,
     limit: i64,
     offset: i64,
+    ascending: bool,
 ) -> Result<(Vec<Payment>, i64)> {
     let rows = sqlx::query(&format!(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at
+                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                price_currency, price_amount, quote_rate, quoted_at
          FROM payments
          WHERE merchant_id = ?
            AND (? IS NULL OR status = ?)
@@ -1004,11 +1117,13 @@ pub async fn list_payments_keyset(
     webhook_status: Option<&str>,
     limit: i64,
     cursor: Option<(&str, &str)>,
+    ascending: bool,
 ) -> Result<Vec<Payment>> {
     let (cursor_ts, cursor_id) = cursor.unwrap_or(("9999-12-31T23:59:59Z", ""));
     let rows = sqlx::query(&format!(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at
+                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                price_currency, price_amount, quote_rate, quoted_at
          FROM payments
          WHERE merchant_id = ?
            AND (? IS NULL OR status = ?)
@@ -1055,7 +1170,8 @@ pub async fn payments_summary(pool: &Db, merchant_id: &str) -> Result<Vec<(Strin
 pub async fn list_pending(pool: &Db) -> Result<Vec<Payment>> {
     let rows = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at
+                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                price_currency, price_amount, quote_rate, quoted_at
          FROM payments
          WHERE status IN ('pending', 'underpaid')
            AND expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now')
@@ -1088,7 +1204,8 @@ pub async fn earliest_open_created_at(pool: &Db) -> Result<Option<String>> {
 pub async fn expire_overdue(pool: &Db, batch_size: i64) -> Result<Vec<Payment>> {
     let overdue = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at
+                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                price_currency, price_amount, quote_rate, quoted_at
          FROM payments
          WHERE status IN ('pending', 'underpaid')
            AND expires_at <= strftime('%Y-%m-%dT%H:%M:%SZ','now')
@@ -1126,7 +1243,8 @@ pub async fn expire_overdue(pool: &Db, batch_size: i64) -> Result<Vec<Payment>> 
 pub async fn find_pending_by_memo(pool: &Db, memo: &str) -> Result<Option<Payment>> {
     let row = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at
+                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                price_currency, price_amount, quote_rate, quoted_at
          FROM payments
          WHERE memo = ?
            AND status IN ('pending', 'underpaid')
@@ -1146,7 +1264,8 @@ pub async fn find_pending_by_memo(pool: &Db, memo: &str) -> Result<Option<Paymen
 pub async fn find_by_memo_any_status(pool: &Db, memo: &str) -> Result<Option<Payment>> {
     let row = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at
+                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                price_currency, price_amount, quote_rate, quoted_at
          FROM payments
          WHERE memo = ?
          ORDER BY created_at DESC
@@ -1157,6 +1276,73 @@ pub async fn find_by_memo_any_status(pool: &Db, memo: &str) -> Result<Option<Pay
     .await?;
 
     Ok(row.as_ref().map(row_to_payment))
+}
+
+impl Payment {
+    /// The `(asset, amount)` pair this intent's own columns currently price in.
+    pub fn current_pair(&self) -> AcceptedPair {
+        AcceptedPair {
+            asset: self.asset.clone(),
+            asset_issuer: self.asset_issuer.clone(),
+            amount: self.amount.clone(),
+        }
+    }
+
+    /// A copy of this intent priced in `pair` instead of its own asset, used to
+    /// verify or describe a payment made in that asset.
+    pub fn with_pair(&self, pair: &AcceptedPair) -> Payment {
+        let mut priced = self.clone();
+        priced.asset = pair.asset.clone();
+        priced.asset_issuer = pair.asset_issuer.clone();
+        priced.amount = pair.amount.clone();
+        priced
+    }
+}
+
+/// Every `(asset, amount)` pair `payment` accepts, in the order the merchant
+/// listed them. An intent created with one asset stores no extra rows, so its
+/// own pair is returned.
+pub async fn accepted_pairs(pool: &Db, payment: &Payment) -> Result<Vec<AcceptedPair>> {
+    let rows = sqlx::query(
+        "SELECT asset, asset_issuer, amount FROM payment_alternatives
+         WHERE payment_id = ? ORDER BY position",
+    )
+    .bind(&payment.id)
+    .fetch_all(pool)
+    .await?;
+    if rows.is_empty() {
+        return Ok(vec![payment.current_pair()]);
+    }
+    Ok(rows
+        .iter()
+        .map(|row| AcceptedPair {
+            asset: row.get("asset"),
+            asset_issuer: row.get("asset_issuer"),
+            amount: row.get("amount"),
+        })
+        .collect())
+}
+
+/// Price a multi-asset intent in `pair`, the first accepted pair a payment
+/// matched (issue #1204). The lock is taken only while the intent is `pending`
+/// with nothing yet received, so a payment in a different asset that races it
+/// cannot re-price the intent. Returns `true` when this call took the lock.
+pub async fn lock_intent_pair(pool: &Db, id: &str, pair: &AcceptedPair) -> Result<bool> {
+    let result = sqlx::query(
+        "UPDATE payments
+            SET asset = ?, asset_issuer = ?, amount = ?,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+          WHERE id = ?
+            AND status = 'pending'
+            AND paid_amount IS NULL",
+    )
+    .bind(&pair.asset)
+    .bind(pair.asset_issuer.as_deref())
+    .bind(&pair.amount)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
 }
 
 /// Transition a payment to a new status, returning `true` when the row was
@@ -2059,13 +2245,16 @@ pub async fn list_api_keys(pool: &Db, merchant_id: &str) -> Result<Vec<ApiKeyInf
 /// `expire_overdue` do.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RevokeKeyOutcome {
-    /// The key was revoked successfully.
-    Revoked,
+    /// The key was revoked successfully, at the given `revoked_at`.
+    Revoked { revoked_at: String },
     /// The key exists and is active, but it is the merchant's only remaining
     /// active key — revoking it would lock them out.
     LastActiveKey,
-    /// No active key with that id was found for this merchant (never existed,
-    /// wrong merchant, or already revoked).
+    /// The key exists for this merchant but was already revoked. Carries the
+    /// original revocation time so retries can be reported as idempotent.
+    AlreadyRevoked { revoked_at: String },
+    /// No key with that id exists for this merchant (never existed or wrong
+    /// merchant).
     NotFound,
 }
 
@@ -2078,8 +2267,10 @@ pub enum RevokeKeyOutcome {
 /// - [`RevokeKeyOutcome::Revoked`] if the key was revoked.
 /// - [`RevokeKeyOutcome::LastActiveKey`] if the key exists but is the only
 ///   remaining active key. The caller should issue a replacement first.
-/// - [`RevokeKeyOutcome::NotFound`] if no active key with that id exists for
-///   this merchant.
+/// - [`RevokeKeyOutcome::AlreadyRevoked`] if the key exists but was already
+///   revoked, with its original `revoked_at`.
+/// - [`RevokeKeyOutcome::NotFound`] if no key with that id exists for this
+///   merchant.
 pub async fn revoke_api_key(
     pool: &Db,
     merchant_id: &str,
@@ -2089,9 +2280,9 @@ pub async fn revoke_api_key(
     // is evaluated atomically with the UPDATE under SQLite's single-writer
     // serialisation. If it evaluates to false (only one active key left), the
     // UPDATE matches zero rows — the same outcome as when the key does not
-    // exist. We distinguish the two by checking whether the key is live at all
-    // in a second, read-only query run only when rows_affected == 0.
-    let affected = sqlx::query(
+    // exist. RETURNING yields the new `revoked_at` only when the row changed.
+    // Otherwise a second, read-only query tells the remaining cases apart.
+    let revoked: Option<Option<String>> = sqlx::query_scalar(
         "UPDATE api_keys
             SET revoked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
           WHERE id = ?
@@ -2105,31 +2296,27 @@ pub async fn revoke_api_key(
     .bind(key_id)
     .bind(merchant_id)
     .bind(merchant_id)
-    .execute(pool)
-    .await?
-    .rows_affected();
+    .fetch_optional(pool)
+    .await?;
 
-    if affected > 0 {
-        return Ok(RevokeKeyOutcome::Revoked);
+    if let Some(Some(revoked_at)) = revoked {
+        return Ok(RevokeKeyOutcome::Revoked { revoked_at });
     }
 
-    // rows_affected == 0: either the key does not exist, or it is the last
-    // active key. Distinguish the two with a read query.
-    let is_last: bool = sqlx::query_scalar(
-        "SELECT EXISTS(
-             SELECT 1 FROM api_keys
-              WHERE id = ? AND merchant_id = ? AND revoked_at IS NULL
-         )",
+    // rows_affected == 0: the key does not exist, is already revoked, or is the
+    // last active key. Distinguish them with a read query.
+    let existing: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT revoked_at FROM api_keys WHERE id = ? AND merchant_id = ?",
     )
     .bind(key_id)
     .bind(merchant_id)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await?;
 
-    if is_last {
-        Ok(RevokeKeyOutcome::LastActiveKey)
-    } else {
-        Ok(RevokeKeyOutcome::NotFound)
+    match existing {
+        None => Ok(RevokeKeyOutcome::NotFound),
+        Some(None) => Ok(RevokeKeyOutcome::LastActiveKey),
+        Some(Some(revoked_at)) => Ok(RevokeKeyOutcome::AlreadyRevoked { revoked_at }),
     }
 }
 
@@ -2274,12 +2461,12 @@ mod tests {
             Some("m1".to_string())
         );
 
-        assert_eq!(
+        assert!(matches!(
             revoke_api_key(&pool, "m1", &key_id)
                 .await
                 .expect("revoking an active key should succeed"),
-            RevokeKeyOutcome::Revoked
-        );
+            RevokeKeyOutcome::Revoked { .. }
+        ));
         assert_eq!(
             find_merchant_by_key(&pool, &raw)
                 .await
@@ -2287,13 +2474,13 @@ mod tests {
             None
         );
 
-        // Revoking again reports that nothing was revoked.
-        assert_eq!(
+        // Revoking again is idempotent: it reports the original revocation.
+        assert!(matches!(
             revoke_api_key(&pool, "m1", &key_id)
                 .await
                 .expect("revoke_api_key should succeed for an existing key"),
-            RevokeKeyOutcome::NotFound
-        );
+            RevokeKeyOutcome::AlreadyRevoked { .. }
+        ));
     }
 
     /// Generated keys must be unique and carry full entropy.

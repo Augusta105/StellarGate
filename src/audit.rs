@@ -166,6 +166,10 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             expires_at: String::new(),
+            price_currency: None,
+            price_amount: None,
+            quote_rate: None,
+            quoted_at: None,
         }
     }
 

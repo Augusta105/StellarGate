@@ -1311,9 +1311,42 @@ async fn reconcile_overdue_intent(
 async fn reconcile_active_payment(
     state: &Arc<AppState>,
     hp: &HorizonPayment,
-    payment: db::Payment,
+    mut payment: db::Payment,
 ) -> anyhow::Result<bool> {
     let hp_hash = hp.transaction_hash.as_deref().unwrap_or("");
+
+    /* A multi-asset intent (issue #1204) settles on the first accepted pair this
+    payment matches. Until something is received it is not priced yet, so the
+    matched pair is locked into the intent before anything is recorded. Every
+    later payment is then judged against that one asset and amount, which is
+    what keeps the overpay/underpay rules below unchanged. */
+    if payment.paid_amount.is_none() {
+        let pairs = db::accepted_pairs(&state.pool, &payment).await?;
+        let matched = pairs.iter().find(|pair| {
+            verify(&payment.with_pair(pair), hp, &state.config.accepted_assets, 0).is_some()
+        });
+        let Some(pair) = matched.cloned() else {
+            return Ok(false);
+        };
+        if pair != payment.current_pair() {
+            if db::lock_intent_pair(&state.pool, &payment.id, &pair).await? {
+                payment = payment.with_pair(&pair);
+            } else {
+                /* Lost the race: a concurrent reconciler priced the intent
+                first. Continue against the intent as it now stands, so a
+                payment in a different asset is ignored, and a late one is
+                reported as post-terminal. */
+                let current = db::get_payment(&state.pool, &payment.id)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("payment {} vanished", payment.id))?;
+                if !matches!(current.status.as_str(), "pending" | "underpaid") {
+                    reconcile_post_terminal_payment(state, hp, &current).await?;
+                    return Ok(false);
+                }
+                payment = current;
+            }
+        }
+    }
 
     /* Cumulative amount already received for this intent — 0 for a fresh
     `pending` payment, non-zero for an `underpaid` one topping up. */
@@ -1434,10 +1467,16 @@ async fn reconcile_post_terminal_payment(
     /* Verify asset and amount match the intent before treating this as a
     meaningful post-terminal payment. An unrelated transaction to the same
     address with a colliding memo should not fire a webhook. */
-    let matched = match matches_intent(payment, hp) {
-        Some(m) => m,
-        None => return Ok(()),
+    /* Any pair the intent accepted counts (issue #1204): a payment in another
+    accepted asset after the intent settled is just as unexpected. */
+    let pairs = db::accepted_pairs(&state.pool, payment).await?;
+    let Some((priced, matched)) = pairs.iter().find_map(|pair| {
+        let priced = payment.with_pair(pair);
+        matches_intent(&priced, hp).map(|m| (priced, m))
+    }) else {
+        return Ok(());
     };
+    let payment = &priced;
 
     /* Record idempotently so a re-seen transaction fires no duplicate webhook.
     If this hash+operation_index is already present the payment was already
@@ -2001,6 +2040,10 @@ mod tests {
             created_at: "now".into(),
             updated_at: "now".into(),
             expires_at: "later".into(),
+            price_currency: None,
+            price_amount: None,
+            quote_rate: None,
+            quoted_at: None,
         }
     }
 

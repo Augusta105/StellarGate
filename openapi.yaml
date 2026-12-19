@@ -1956,7 +1956,7 @@ components:
 
     RevokeApiKeyResponse:
       type: object
-      required: [key_id, revoked]
+      required: [key_id, revoked, revoked_at]
       properties:
         key_id:
           type: string
@@ -1964,6 +1964,10 @@ components:
         revoked:
           type: boolean
           example: true
+        revoked_at:
+          type: string
+          format: date-time
+          description: When the key was revoked. For a repeat call, the original revocation time.
 
     PaymentStatus:
       type: string
@@ -2044,6 +2048,24 @@ components:
         expires_at:
           type: string
           format: date-time
+        price_currency:
+          type: [string, "null"]
+          description: Fiat currency the intent was priced in. `null` when created with `amount`.
+          example: USD
+        price_amount:
+          type: [string, "null"]
+          description: Fiat amount the intent was priced at. `null` when created with `amount`.
+          example: "10.00"
+        quote_rate:
+          type: [string, "null"]
+          description: >-
+            Fiat per one unit of `asset`, used to convert `price_amount` into
+            `amount`. `null` when created with `amount`.
+          example: "0.12"
+        quoted_at:
+          type: [string, "null"]
+          format: date-time
+          description: When the quote was taken. The quote lapses with `expires_at`.
 
     PublicPaymentView:
       type: object
@@ -2064,7 +2086,10 @@ components:
 
     CreatePaymentRequest:
       type: object
-      required: [amount]
+      description: >-
+        Exactly one of `amount` or `price` is required. A `price` is converted
+        to `asset` at the gateway's configured fiat rate, and the quote is stored
+        on the intent. The quote lapses with the intent's TTL, like the intent.
       # The server rejects any field not listed here with 400 unknown_field.
       # `merchant_id` used to be documented but was never read — the merchant is
       # taken from the API key — so sending it now fails loudly instead of
@@ -2079,6 +2104,22 @@ components:
             configuration (optionally per asset); exceeding a configured
             bound returns 400 amount_out_of_range naming the limit.
           example: "10.00"
+        price:
+          type: object
+          additionalProperties: false
+          required: [currency, amount]
+          description: >-
+            A fiat price to convert into `asset` at the configured rate. Use it
+            instead of `amount`.
+          properties:
+            currency:
+              type: string
+              description: ISO 4217 code, e.g. USD. A rate must be configured for `asset` and this currency.
+              example: USD
+            amount:
+              type: string
+              description: Positive decimal, up to 7 decimal places.
+              example: "10.00"
         asset:
           type: string
           enum: [XLM, USDC]

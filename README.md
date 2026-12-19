@@ -905,7 +905,10 @@ history instead of paging through it to find them.
 Revoke a key. Effective immediately — the next request using it gets `401`.
 Admin only.
 
-**`200 OK`** — `{ "key_id": "…", "revoked": true }`
+**`200 OK`** — `{ "key_id": "…", "revoked": true, "revoked_at": "…" }`
+
+Revoking a key that is already revoked is idempotent: it also returns `200 OK`
+with the original `revoked_at`, so a retry after a network error is safe.
 
 > Refuses with `last_active_key` if it would revoke a merchant's **only** active
 > key. This API has no self-service recovery, so that would turn a routine
@@ -1040,12 +1043,13 @@ browser history, so treat anything on that response as effectively public.
 
 ### `GET /payments`
 
-List the authenticated merchant's payments, newest first. Supports **cursor**
+List the authenticated merchant's payments, newest first by default. Supports **cursor**
 (recommended) and **offset** (legacy) pagination.
 
 | Param | Description | Default |
 |---|---|---|
 | `status` | Filter by `pending`, `completed`, `underpaid`, or `expired` | all |
+| `order` | `desc` (newest first) or `asc` (oldest first, e.g. for walking forward from a checkpoint). Any other value: `400 invalid_order`. | `desc` |
 | `limit` | Page size, 1–100. Outside that range: `400 invalid_limit`. | `20` |
 | `cursor` | Keyset cursor from a previous `next_cursor`. Mutually exclusive with `offset`. | — |
 | `offset` | Rows to skip (legacy; prefer `cursor`). Capped at `10000` — above that, `400 invalid_offset`. Mutually exclusive with `cursor`. | `0` |

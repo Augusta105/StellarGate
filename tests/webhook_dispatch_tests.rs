@@ -48,6 +48,7 @@ fn make_config(webhook_secret: &str, retry_attempts: u32) -> Config {
         trustline_check_interval_secs: 3600,
         poll_max_pages_per_cycle: 50,
         payment_ttl_secs: 3600,
+        fiat_rates: Vec::new(),
         cors_allowed_origins: vec![],
         listener_mode: ListenerMode::Poll,
         // These tests dispatch to a wiremock server on 127.0.0.1, which the
