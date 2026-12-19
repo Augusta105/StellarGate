@@ -500,10 +500,43 @@ pub struct HorizonHttpError {
     body: String,
 }
 
+/// Longest response body echoed into an error message. Horizon or a proxy in
+/// front of it may return a multi-kilobyte HTML page on every failed poll.
+const MAX_ERROR_BODY_BYTES: usize = 512;
+
 impl std::fmt::Display for HorizonHttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Horizon returned {}: {}", self.status, self.body)
+        write!(
+            f,
+            "Horizon returned {}: {}",
+            self.status,
+            summarize_error_body(&self.body)
+        )
     }
+}
+
+/// Summarise a Horizon error body for logging: the problem+json `title` and
+/// `detail` when present, otherwise the raw body, truncated to
+/// [`MAX_ERROR_BODY_BYTES`] on a char boundary.
+fn summarize_error_body(body: &str) -> String {
+    let problem = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            let field = |key: &str| v.get(key).and_then(|s| s.as_str()).map(str::to_owned);
+            match (field("title"), field("detail")) {
+                (Some(t), Some(d)) => Some(format!("{t}: {d}")),
+                (t, d) => t.or(d),
+            }
+        });
+    let text = problem.as_deref().unwrap_or(body);
+    if text.len() <= MAX_ERROR_BODY_BYTES {
+        return text.to_owned();
+    }
+    let mut end = MAX_ERROR_BODY_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… [truncated, {} bytes total]", &text[..end], text.len())
 }
 
 impl std::error::Error for HorizonHttpError {}
