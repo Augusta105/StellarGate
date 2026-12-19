@@ -325,6 +325,9 @@ fn dashboard_routes() -> axum::Router<Arc<AppState>> {
         /dashboard/ falls through to the JSON 404 and is never read from
         disk, so nothing under static/ is exposed by accident. */
         .route("/dashboard/session.js", get(dashboard_session_js))
+        .route("/dashboard/prefs.js", get(dashboard_prefs_js))
+        .route("/dashboard/sort.js", get(dashboard_sort_js))
+        .route("/dashboard/svg.js", get(dashboard_svg_js))
         .route("/dashboard/state.js", get(dashboard_state_js))
         .route("/dashboard/keys.js", get(dashboard_keys_js))
         .route("/dashboard/vendor/qrcode.js", get(dashboard_qrcode_js))
@@ -1406,6 +1409,9 @@ const DASHBOARD_CSS: &str = include_str!("../../static/dashboard.css");
 const DASHBOARD_JS: &str = include_str!("../../static/dashboard.js");
 const DASHBOARD_FORMAT_JS: &str = include_str!("../../static/format.js");
 const DASHBOARD_SESSION_JS: &str = include_str!("../../static/session.js");
+const DASHBOARD_PREFS_JS: &str = include_str!("../../static/prefs.js");
+const DASHBOARD_SORT_JS: &str = include_str!("../../static/sort.js");
+const DASHBOARD_SVG_JS: &str = include_str!("../../static/svg.js");
 const DASHBOARD_STATE_JS: &str = include_str!("../../static/state.js");
 const DASHBOARD_KEYS_JS: &str = include_str!("../../static/keys.js");
 const DASHBOARD_QRCODE_JS: &str = include_str!("../../static/vendor/qrcode.js");
@@ -1507,6 +1513,18 @@ async fn dashboard_format_js(headers: HeaderMap) -> Response {
 
 async fn dashboard_session_js(headers: HeaderMap) -> Response {
     dashboard_asset(DASHBOARD_SESSION_JS, "text/javascript; charset=utf-8", &headers)
+}
+
+async fn dashboard_prefs_js(headers: HeaderMap) -> Response {
+    dashboard_asset(DASHBOARD_PREFS_JS, "text/javascript; charset=utf-8", &headers)
+}
+
+async fn dashboard_sort_js(headers: HeaderMap) -> Response {
+    dashboard_asset(DASHBOARD_SORT_JS, "text/javascript; charset=utf-8", &headers)
+}
+
+async fn dashboard_svg_js(headers: HeaderMap) -> Response {
+    dashboard_asset(DASHBOARD_SVG_JS, "text/javascript; charset=utf-8", &headers)
 }
 
 async fn dashboard_state_js(headers: HeaderMap) -> Response {
