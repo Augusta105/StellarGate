@@ -59,9 +59,10 @@
     for (const key of data.keys || []) {
       const item = document.createElement("li");
       const description = document.createElement("span");
-      description.textContent = (key.label || "Unlabelled") + " · " + key.prefix + " · " + (key.active ? "Active" : "Revoked") +
+      description.textContent = (key.label || "Unlabelled") + " · " + key.prefix + " · " + (key.revoked_at ? "Revoked" : key.expired ? "Expired" : "Active") +
         " · created " + new Date(key.created_at).toLocaleString() +
         " · last used " + (key.last_used_at ? new Date(key.last_used_at).toLocaleString() : "never") +
+        (key.expires_at ? " · " + (key.expired ? "expired " : "expires ") + new Date(key.expires_at).toLocaleString() : "") +
         (key.revoked_at ? " · revoked " + new Date(key.revoked_at).toLocaleString() : "");
       item.appendChild(description);
       if (key.active) {

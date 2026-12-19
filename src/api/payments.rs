@@ -1,4 +1,4 @@
-use crate::{AppState, api::AuthenticatedMerchant, db, money};
+use crate::{AppState, api::AuthenticatedMerchant, config::AcceptedAsset, db, money};
 use axum::{
     Json,
     extract::{
@@ -12,7 +12,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use time::format_description::well_known::Rfc3339;
+use tokio::sync::broadcast;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 /// An error with an HTTP status, a stable machine-readable code, and a human message.
@@ -175,42 +178,33 @@ where
 
 #[derive(Deserialize)]
 pub struct CreatePaymentRequest {
-    /// An on-chain amount of `asset`. Exactly one of `amount` or `price` must be
-    /// given.
-    pub amount: Option<String>,
-    /// A fiat price, converted to `asset` at the configured rate and recorded on
-    /// the intent as a quote. Exactly one of `amount` or `price` must be given.
-    pub price: Option<PriceRequest>,
-    /// The asset to price the intent in. Defaults to XLM when omitted. Not
-    /// allowed together with `accept`.
+    pub amount: String,
     pub asset: Option<String>,
-    /// Several `(asset, amount)` pairs the intent accepts, sharing one memo. The
-    /// first matching payment settles it. Replaces `asset`, `amount` and `price`.
-    pub accept: Option<Vec<AcceptRequest>>,
     pub webhook_url: Option<String>,
 }
 
-#[derive(Deserialize)]
-pub struct PriceRequest {
-    pub currency: String,
-    pub amount: String,
-}
-
-#[derive(Deserialize)]
-pub struct AcceptRequest {
-    pub asset: String,
-    pub amount: String,
-}
-
-/// Most `(asset, amount)` pairs one intent may accept.
-const MAX_ACCEPTED_PAIRS: usize = 4;
-
-/// Resolve an asset code against the allow-list, so the issuer is known.
-fn resolve_asset<'a>(
-    accepted: &'a [crate::config::AcceptedAsset],
-    asset: &str,
-) -> Result<&'a crate::config::AcceptedAsset, AppError> {
-    accepted.iter().find(|a| a.code == asset).ok_or_else(|| {
+pub async fn create(
+    State(state): State<Arc<AppState>>,
+    Extension(AuthenticatedMerchant(merchant_id)): Extension<AuthenticatedMerchant>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    JsonBody(body): JsonBody<CreatePaymentRequest>,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    let accepted = &state.config.accepted_assets;
+    /* When the client omits `asset`, default to the first configured accepted
+    asset rather than a hard-coded XLM: a USDC-only gateway must not reject a
+    request the client never made in XLM (issue #1186). */
+    let requested = body
+        .asset
+        .clone()
+        .or_else(|| accepted.first().map(|a| a.code.clone()))
+        .unwrap_or_default();
+    /* Resolve the *whole* asset identity, not just the code: the issuer is
+    persisted with the intent so the pair can be audited, reported to the
+    merchant, and reconciled against an external ledger later (issue #223).
+    Where the allow-list carries two entries for one code, the first wins —
+    the same entry the previous code-only check would have accepted. */
+    let Some(accepted_asset) = resolve_accepted_asset(accepted, &requested) else {
         let codes = accepted
             .iter()
             .map(|a| a.code.as_str())
@@ -218,22 +212,7 @@ fn resolve_asset<'a>(
             .join(", ");
         AppError::bad_request(
             "unsupported_asset",
-            format!("unsupported asset '{}'; supported: {}", asset, codes),
-        )
-    })
-}
-
-/// Validate the `accept` list of a multi-asset intent (issue #1204). Each entry
-/// must name a supported asset with a valid amount, and an asset may be listed
-/// only once, since the first matching payment must identify the pair alone.
-fn resolve_accepted_pairs(
-    accepted: &[crate::config::AcceptedAsset],
-    entries: &[AcceptRequest],
-) -> Result<Vec<db::AcceptedPair>, AppError> {
-    if entries.is_empty() || entries.len() > MAX_ACCEPTED_PAIRS {
-        return Err(AppError::bad_request(
-            "invalid_request",
-            format!("accept must list between 1 and {MAX_ACCEPTED_PAIRS} asset/amount pairs"),
+            format!("unsupported asset '{}'; supported: {}", requested, codes),
         ));
     }
     let mut pairs: Vec<db::AcceptedPair> = Vec::with_capacity(entries.len());
@@ -493,9 +472,9 @@ pub async fn create(
             merchant_id: &merchant_id,
             destination_address: &state.config.gateway_public,
             memo: &memo,
-            amount: &primary.amount,
-            asset: &primary.asset,
-            asset_issuer: primary.asset_issuer.as_deref(),
+            amount: &body.amount,
+            asset: &accepted_asset.code,
+            asset_issuer: accepted_asset.issuer.as_deref(),
             webhook_url: body.webhook_url.as_deref(),
             ttl_secs: state.config.payment_ttl_secs as i64,
         },
@@ -524,6 +503,27 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(created_json(&state.pool, &payment, &state.config.network).await?)))
 }
 
+/// Find the configured asset a client's `requested` code refers to.
+///
+/// Stellar asset codes are case-sensitive (`yUSDC` and `YUSDC` are different
+/// assets), so an exact match always wins. A case-insensitive match is only
+/// used as a fallback when it is unambiguous, so `usdc` still reaches a
+/// configured `USDC` without letting a lower-case code silently resolve to the
+/// wrong asset when two configured codes differ only by case.
+fn resolve_accepted_asset<'a>(
+    accepted: &'a [AcceptedAsset],
+    requested: &str,
+) -> Option<&'a AcceptedAsset> {
+    if let Some(exact) = accepted.iter().find(|a| a.code == requested) {
+        return Some(exact);
+    }
+    let mut folded = accepted.iter().filter(|a| a.code.eq_ignore_ascii_case(requested));
+    match (folded.next(), folded.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
+}
+
 /// `GET /payments/:id` — status for one payment.
 ///
 /// This route stays reachable without a merchant key so a checkout page can
@@ -546,10 +546,10 @@ pub async fn get_by_id(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(q): Query<GetPaymentQuery>,
 ) -> Result<Json<Value>, AppError> {
-    let payment = db::get_payment(&state.pool, &id)
-        .await?
-        .ok_or_else(|| AppError::not_found("payment_not_found", "payment not found"))?;
+    let wait = Duration::from_secs(q.wait.unwrap_or(0).min(MAX_WAIT_SECS));
+    let payment = wait_for_settlement(&state, &id, wait).await?;
 
     let Some(key) = bearer_token(&headers) else {
         return Ok(Json(public_view(&payment)));
@@ -572,10 +572,10 @@ pub async fn get_by_id(
         Some(_) => {
             tracing::warn!(
                 %source_ip,
-                reason = "invalid_key",
-                "auth denied: API key did not match any merchant"
+                reason = "payment_owned_by_another_merchant",
+                "valid API key denied access to another merchant's payment"
             );
-            state.auth_metrics.record_failure_invalid_key();
+            state.auth_metrics.record_success();
             Err(AppError::not_found("payment_not_found", "payment not found"))
         }
         None => {
@@ -592,6 +592,47 @@ pub async fn get_by_id(
             ))
         }
     }
+}
+
+/// Load a payment, or `404`.
+async fn load_payment(state: &AppState, id: &str) -> Result<db::Payment, AppError> {
+    db::get_payment(&state.pool, id)
+        .await?
+        .ok_or_else(|| AppError::not_found("payment_not_found", "payment not found"))
+}
+
+/// Read a payment, holding the request open for up to `wait` while it is still
+/// `pending` (issue #1200). Returns as soon as `settle` or the expiry sweep
+/// reports a change for this id, or when the deadline passes, whichever is
+/// first. Always returns the row as it is in the DB, so the caller's projection
+/// rules apply unchanged.
+async fn wait_for_settlement(
+    state: &AppState,
+    id: &str,
+    wait: Duration,
+) -> Result<db::Payment, AppError> {
+    if wait.is_zero() {
+        return load_payment(state, id).await;
+    }
+    // Subscribe before the first read: a change committed between the read and
+    // the subscribe would otherwise be missed and the request would sleep to
+    // its deadline for nothing.
+    let mut events = payment_events::subscribe();
+    let mut payment = load_payment(state, id).await?;
+    let deadline = Instant::now() + wait;
+    while payment.status == "pending" {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let relevant = match tokio::time::timeout(remaining, events.recv()).await {
+            Ok(Ok(changed)) => changed == id,
+            // Dropped messages may have included ours: re-check the row.
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => true,
+            Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break,
+        };
+        if relevant {
+            payment = load_payment(state, id).await?;
+        }
+    }
+    Ok(payment)
 }
 
 /// Extract a bearer token, if one was supplied at all.
@@ -615,6 +656,16 @@ fn public_view(p: &db::Payment) -> Value {
     })
 }
 
+/// Longest a `GET /v1/payments/{id}?wait=` request may be held open.
+const MAX_WAIT_SECS: u64 = 30;
+
+#[derive(Deserialize)]
+pub struct GetPaymentQuery {
+    /// Seconds to hold the request while the payment is `pending`, capped at
+    /// [`MAX_WAIT_SECS`]. Absent or `0` answers immediately.
+    pub wait: Option<u64>,
+}
+
 #[derive(Deserialize)]
 pub struct ListQuery {
     pub status: Option<String>,
@@ -623,7 +674,7 @@ pub struct ListQuery {
     pub cursor: Option<String>,
     pub created_after: Option<String>,
     pub created_before: Option<String>,
-    pub order: Option<String>,
+    pub webhook_status: Option<String>,
 }
 
 const DEFAULT_LIMIT: i64 = 20;
@@ -634,6 +685,9 @@ const MAX_LIMIT: i64 = 100;
 /// (`db::expire_overdue`). Nothing writes any other value, so anything else is
 /// a guaranteed-empty filter and is rejected as invalid.
 const VALID_STATUSES: [&str; 4] = ["pending", "completed", "underpaid", "expired"];
+/// Values of the `webhook_status` field the list response reports (see
+/// `attach_webhook_status`), and therefore the only ones worth filtering on.
+const VALID_WEBHOOK_STATUSES: [&str; 3] = ["delivered", "failing", "none"];
 
 pub async fn list(
     State(state): State<Arc<AppState>>,
@@ -649,6 +703,19 @@ pub async fn list(
                 "invalid status '{}'; valid: {}",
                 s,
                 VALID_STATUSES.join(", ")
+            ),
+        ));
+    }
+
+    if let Some(s) = &q.webhook_status
+        && !VALID_WEBHOOK_STATUSES.contains(&s.as_str())
+    {
+        return Err(AppError::bad_request(
+            "invalid_webhook_status",
+            format!(
+                "invalid webhook_status '{}'; valid: {}",
+                s,
+                VALID_WEBHOOK_STATUSES.join(", ")
             ),
         ));
     }
@@ -714,6 +781,7 @@ pub async fn list(
             q.status.as_deref(),
             created_after.as_deref(),
             created_before.as_deref(),
+            q.webhook_status.as_deref(),
             limit,
             Some((&cursor_ts, &cursor_id)),
             ascending,
@@ -743,6 +811,7 @@ pub async fn list(
             q.status.as_deref(),
             created_after.as_deref(),
             created_before.as_deref(),
+            q.webhook_status.as_deref(),
             limit,
             offset,
             ascending,
@@ -913,7 +982,42 @@ pub async fn list_webhooks(
 
     Ok(Json(json!({
         "payment_id": payment.id,
+        "paymentId": payment.id,
         "deliveries": deliveries.iter().map(delivery_to_json).collect::<Vec<_>>(),
+    })))
+}
+
+/// `GET /v1/payments/{id}/transactions` — every on-chain operation credited to
+/// the payment, so a merchant can reconcile partial payments and see which
+/// transactions to refund.
+pub async fn list_transactions(
+    State(state): State<Arc<AppState>>,
+    Extension(AuthenticatedMerchant(merchant_id)): Extension<AuthenticatedMerchant>,
+    Path(payment_id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    // Same ownership check as `list_webhooks`: another merchant's payment gets
+    // the same 404 as a missing one.
+    let payment = db::get_payment(&state.pool, &payment_id)
+        .await?
+        .filter(|p| p.merchant_id == merchant_id)
+        .ok_or_else(|| {
+            AppError::new(
+                StatusCode::NOT_FOUND,
+                "payment_not_found",
+                "payment not found",
+            )
+        })?;
+
+    let transactions = db::list_processed_transactions(&state.pool, &payment.id).await?;
+
+    Ok(Json(json!({
+        "payment_id": payment.id,
+        "transactions": transactions.iter().map(|t| json!({
+            "tx_hash": t.tx_hash,
+            "operation_index": t.operation_index,
+            "amount": money::stroops_to_string(t.amount_stroops),
+            "recorded_at": t.recorded_at,
+        })).collect::<Vec<_>>(),
     })))
 }
 
@@ -951,14 +1055,19 @@ fn delivery_to_json(d: &db::WebhookDelivery) -> Value {
     json!({
         "id": d.id,
         "payment_id": d.payment_id,
+        "paymentId": d.payment_id,
         "url": d.url,
         "event": d.event(),
         "status": d.status,
         "attempts": d.attempts,
         "manual_attempts": d.manual_attempts,
+        "manualAttempts": d.manual_attempts,
         "last_attempt": d.last_attempt,
+        "lastAttempt": d.last_attempt,
         "acknowledged_at": d.acknowledged_at,
+        "acknowledgedAt": d.acknowledged_at,
         "created_at": d.created_at,
+        "createdAt": d.created_at,
     })
 }
 
@@ -1119,6 +1228,53 @@ mod tests {
             quote_rate: None,
             quoted_at: None,
         }
+    }
+
+    // ── Asset code resolution (issue #1185) ───────────────────────────────
+
+    fn asset(code: &str, issuer: Option<&str>) -> AcceptedAsset {
+        AcceptedAsset {
+            code: code.into(),
+            issuer: issuer.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn resolve_accepted_asset_matches_lower_case_code_exactly() {
+        let accepted = vec![asset("yUSDC", Some("GISSUER"))];
+        assert_eq!(
+            resolve_accepted_asset(&accepted, "yUSDC").map(|a| a.code.as_str()),
+            Some("yUSDC")
+        );
+    }
+
+    #[test]
+    fn resolve_accepted_asset_prefers_exact_case_over_fold() {
+        let accepted = vec![asset("USDC", Some("GA")), asset("usdc", Some("GB"))];
+        let hit = resolve_accepted_asset(&accepted, "usdc").unwrap();
+        assert_eq!(hit.code, "usdc");
+        assert_eq!(hit.issuer.as_deref(), Some("GB"));
+    }
+
+    #[test]
+    fn resolve_accepted_asset_folds_case_when_unambiguous() {
+        let accepted = vec![asset("USDC", Some("GA"))];
+        assert_eq!(
+            resolve_accepted_asset(&accepted, "usdc").map(|a| a.code.as_str()),
+            Some("USDC")
+        );
+    }
+
+    #[test]
+    fn resolve_accepted_asset_rejects_ambiguous_fold() {
+        let accepted = vec![asset("yUSDC", Some("GA")), asset("YUSDC", Some("GB"))];
+        assert!(resolve_accepted_asset(&accepted, "yusdc").is_none());
+    }
+
+    #[test]
+    fn resolve_accepted_asset_rejects_unknown_code() {
+        let accepted = vec![asset("yUSDC", Some("GA"))];
+        assert!(resolve_accepted_asset(&accepted, "EURC").is_none());
     }
 
     // ── SEP-7 URI building (issue #1012) ──────────────────────────────────

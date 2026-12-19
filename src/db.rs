@@ -203,7 +203,7 @@ pub async fn migrate(pool: &Db) -> Result<()> {
             url TEXT NOT NULL,
             payload TEXT NOT NULL,
             event_type TEXT,
-            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'failed')),
+            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sending', 'delivered', 'failed')),
             attempts INTEGER NOT NULL DEFAULT 0,
             last_attempt TEXT,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
@@ -340,11 +340,25 @@ pub async fn migrate(pool: &Db) -> Result<()> {
             label TEXT,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
             last_used_at TEXT,
-            revoked_at TEXT
+            revoked_at TEXT,
+            expires_at TEXT
         )",
     )
     .execute(&mut *tx)
     .await?;
+
+    /* Databases created before optional key expiry (issue #1198) lack the
+    column. Add it nullable: NULL means the key never expires. */
+    let has_key_expires_at: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('api_keys') WHERE name = 'expires_at'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if has_key_expires_at == 0 {
+        sqlx::query("ALTER TABLE api_keys ADD COLUMN expires_at TEXT")
+            .execute(&mut *tx)
+            .await?;
+    }
 
     /* idx_api_keys_hash duplicates the automatic unique index SQLite creates for
     the UNIQUE constraint on api_keys.key_hash (issue #1002). The constraint
@@ -361,14 +375,18 @@ pub async fn migrate(pool: &Db) -> Result<()> {
     revoke a merchant's last active key atomically, but this trigger enforces
     the same invariant in the database itself, so any other code path (or a
     future regression) that tombstones the final active key is rejected
-    within the same statement/transaction. */
+    within the same statement/transaction. "Active" here means usable: not
+    revoked and not past `expires_at` (issue #1198), so an expired key cannot
+    keep a merchant's revocation guard satisfied. */
     sqlx::query(
         "CREATE TRIGGER IF NOT EXISTS trg_api_keys_keep_one_active
          BEFORE UPDATE OF revoked_at ON api_keys
          WHEN OLD.revoked_at IS NULL
           AND NEW.revoked_at IS NOT NULL
           AND (SELECT COUNT(*) FROM api_keys
-                WHERE merchant_id = OLD.merchant_id AND revoked_at IS NULL) <= 1
+                WHERE merchant_id = OLD.merchant_id AND revoked_at IS NULL
+                  AND (expires_at IS NULL
+                       OR expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now'))) <= 1
          BEGIN
              SELECT RAISE(ABORT, 'last_active_key');
          END",
@@ -612,7 +630,7 @@ pub async fn migrate(pool: &Db) -> Result<()> {
 /// value out of these tables: a row with an unknown status is handled by no
 /// query, so it is never swept, redriven or pruned.
 const PAYMENT_STATUSES: [&str; 4] = ["pending", "completed", "underpaid", "expired"];
-const WEBHOOK_DELIVERY_STATUSES: [&str; 3] = ["pending", "delivered", "failed"];
+const WEBHOOK_DELIVERY_STATUSES: [&str; 4] = ["pending", "sending", "delivered", "failed"];
 
 /// Final DDL for `payments`, used when rebuilding a table created before the
 /// CHECK existed. Matches the fresh-database statement in [`migrate`].
@@ -645,7 +663,7 @@ const WEBHOOK_DELIVERIES_REBUILD_DDL: &str = "CREATE TABLE webhook_deliveries (
             url TEXT NOT NULL,
             payload TEXT NOT NULL,
             event_type TEXT,
-            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'failed')),
+            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sending', 'delivered', 'failed')),
             attempts INTEGER NOT NULL DEFAULT 0,
             last_attempt TEXT,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
@@ -937,13 +955,11 @@ pub async fn create_payment_with_pairs(
     /* Compute the expiry as `now + ttl_secs` in SQLite so it shares the exact
     clock and RFC 3339 format as created_at. */
     let ttl_modifier = format!("{:+} seconds", new.ttl_secs);
-    let mut tx = pool.begin().await?;
-    sqlx::query(
-        "INSERT INTO payments (id, merchant_id, destination_address, memo, amount, asset, asset_issuer, webhook_url, expires_at,
-                               price_currency, price_amount, quote_rate, quoted_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now',?),
-                 ?, ?, ?,
-                 CASE WHEN ? THEN strftime('%Y-%m-%dT%H:%M:%SZ','now') END)",
+    let row = sqlx::query(
+        "INSERT INTO payments (id, merchant_id, destination_address, memo, amount, asset, asset_issuer, webhook_url, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now',?))
+         RETURNING id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
+                   webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at",
     )
     .bind(new.id)
     .bind(new.merchant_id)
@@ -954,33 +970,10 @@ pub async fn create_payment_with_pairs(
     .bind(new.asset_issuer)
     .bind(new.webhook_url)
     .bind(&ttl_modifier)
-    .bind(quote.map(|q| q.currency.as_str()))
-    .bind(quote.map(|q| q.price_amount.as_str()))
-    .bind(quote.map(|q| q.rate.as_str()))
-    .bind(quote.is_some())
-    .execute(&mut *tx)
+    .fetch_one(pool)
     .await?;
 
-    for (position, pair) in pairs.iter().enumerate() {
-        let stroops = crate::money::parse_stroops(&pair.amount)
-            .ok_or_else(|| anyhow::anyhow!("Invalid amount"))?;
-        sqlx::query(
-            "INSERT INTO payment_alternatives (payment_id, asset, asset_issuer, amount, position)
-             VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(new.id)
-        .bind(&pair.asset)
-        .bind(pair.asset_issuer.as_deref())
-        .bind(crate::money::stroops_to_string(stroops))
-        .bind(position as i64)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
-
-    get_payment(pool, new.id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Payment not found after insert"))
+    Ok(row_to_payment(&row))
 }
 
 /// Look up the payment id previously minted for `(merchant_id, key)`, if any.
@@ -1041,17 +1034,32 @@ pub async fn get_payment(pool: &Db, id: &str) -> Result<Option<Payment>> {
     Ok(row.as_ref().map(row_to_payment))
 }
 
+/// SQL predicate matching the `webhook_status` the list response reports for a
+/// payment: `none` when there is no webhook or no delivery yet, `delivered` when
+/// the latest delivery succeeded, `failing` otherwise. Bound as `?` twice (the
+/// null-check and the comparison), so callers pass the filter value twice.
+const WEBHOOK_STATUS_FILTER: &str = "(? IS NULL OR (
+           CASE WHEN payments.webhook_url IS NULL THEN 'none'
+                ELSE COALESCE((
+                    SELECT CASE WHEN wd.status = 'delivered' THEN 'delivered' ELSE 'failing' END
+                      FROM webhook_deliveries wd
+                     WHERE wd.payment_id = payments.id
+                     ORDER BY wd.created_at DESC, wd.id DESC LIMIT 1
+                ), 'none')
+           END) = ?)";
+
 pub async fn list_payments(
     pool: &Db,
     merchant_id: &str,
     status: Option<&str>,
     created_after: Option<&str>,
     created_before: Option<&str>,
+    webhook_status: Option<&str>,
     limit: i64,
     offset: i64,
     ascending: bool,
 ) -> Result<(Vec<Payment>, i64)> {
-    let sql = if ascending {
+    let rows = sqlx::query(&format!(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
                 webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
                 price_currency, price_amount, quote_rate, quoted_at
@@ -1060,38 +1068,9 @@ pub async fn list_payments(
            AND (? IS NULL OR status = ?)
            AND (? IS NULL OR created_at >= ?)
            AND (? IS NULL OR created_at <= ?)
-         ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?"
-    } else {
-        "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
-                price_currency, price_amount, quote_rate, quoted_at
-         FROM payments
-         WHERE merchant_id = ?
-           AND (? IS NULL OR status = ?)
-           AND (? IS NULL OR created_at >= ?)
-           AND (? IS NULL OR created_at <= ?)
+           AND {WEBHOOK_STATUS_FILTER}
          ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
-    };
-    let rows = sqlx::query(sql)
-        .bind(merchant_id)
-        .bind(status)
-        .bind(status)
-        .bind(created_after)
-        .bind(created_after)
-        .bind(created_before)
-        .bind(created_before)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(pool)
-        .await?;
-
-    let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM payments
-         WHERE merchant_id = ?
-           AND (? IS NULL OR status = ?)
-           AND (? IS NULL OR created_at >= ?)
-           AND (? IS NULL OR created_at <= ?)",
-    )
+    ))
     .bind(merchant_id)
     .bind(status)
     .bind(status)
@@ -1099,6 +1078,30 @@ pub async fn list_payments(
     .bind(created_after)
     .bind(created_before)
     .bind(created_before)
+    .bind(webhook_status)
+    .bind(webhook_status)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+
+    let total: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM payments
+         WHERE merchant_id = ?
+           AND (? IS NULL OR status = ?)
+           AND (? IS NULL OR created_at >= ?)
+           AND (? IS NULL OR created_at <= ?)
+           AND {WEBHOOK_STATUS_FILTER}"
+    ))
+    .bind(merchant_id)
+    .bind(status)
+    .bind(status)
+    .bind(created_after)
+    .bind(created_after)
+    .bind(created_before)
+    .bind(created_before)
+    .bind(webhook_status)
+    .bind(webhook_status)
     .fetch_one(pool)
     .await?;
 
@@ -1111,14 +1114,13 @@ pub async fn list_payments_keyset(
     status: Option<&str>,
     created_after: Option<&str>,
     created_before: Option<&str>,
+    webhook_status: Option<&str>,
     limit: i64,
     cursor: Option<(&str, &str)>,
     ascending: bool,
 ) -> Result<Vec<Payment>> {
     let (cursor_ts, cursor_id) = cursor.unwrap_or(("9999-12-31T23:59:59Z", ""));
-    // Forward (`asc`) pages walk past the cursor with `>`; backward (`desc`)
-    // pages with `<`. The cursor row itself is excluded in both directions.
-    let sql = if ascending {
+    let rows = sqlx::query(&format!(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
                 webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
                 price_currency, price_amount, quote_rate, quoted_at
@@ -1127,35 +1129,26 @@ pub async fn list_payments_keyset(
            AND (? IS NULL OR status = ?)
            AND (? IS NULL OR created_at >= ?)
            AND (? IS NULL OR created_at <= ?)
-           AND (? = '' OR created_at > ? OR (created_at = ? AND id > ?))
-         ORDER BY created_at ASC, id ASC LIMIT ?"
-    } else {
-        "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
-                price_currency, price_amount, quote_rate, quoted_at
-         FROM payments
-         WHERE merchant_id = ?
-           AND (? IS NULL OR status = ?)
-           AND (? IS NULL OR created_at >= ?)
-           AND (? IS NULL OR created_at <= ?)
+           AND {WEBHOOK_STATUS_FILTER}
            AND (? = '' OR created_at < ? OR (created_at = ? AND id < ?))
          ORDER BY created_at DESC, id DESC LIMIT ?"
-    };
-    let rows = sqlx::query(sql)
-        .bind(merchant_id)
-        .bind(status)
-        .bind(status)
-        .bind(created_after)
-        .bind(created_after)
-        .bind(created_before)
-        .bind(created_before)
-        .bind(cursor_id)
-        .bind(cursor_ts)
-        .bind(cursor_ts)
-        .bind(cursor_id)
-        .bind(limit)
-        .fetch_all(pool)
-        .await?;
+    ))
+    .bind(merchant_id)
+    .bind(status)
+    .bind(status)
+    .bind(created_after)
+    .bind(created_after)
+    .bind(created_before)
+    .bind(created_before)
+    .bind(webhook_status)
+    .bind(webhook_status)
+    .bind(cursor_id)
+    .bind(cursor_ts)
+    .bind(cursor_ts)
+    .bind(cursor_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
 
     Ok(rows.iter().map(row_to_payment).collect())
 }
@@ -1439,6 +1432,42 @@ pub async fn sum_processed_stroops(pool: &Db, payment_id: &str) -> Result<i64> {
     .fetch_one(pool)
     .await?;
     Ok(total)
+}
+
+/// One on-chain operation credited to a payment, as recorded in
+/// `processed_transactions`.
+#[derive(Debug, Clone)]
+pub struct ProcessedTransaction {
+    pub tx_hash: String,
+    pub operation_index: i64,
+    pub amount_stroops: i64,
+    pub recorded_at: String,
+}
+
+/// Every transaction operation credited to `payment_id`, oldest first. The
+/// caller is responsible for checking that the payment belongs to the merchant.
+pub async fn list_processed_transactions(
+    pool: &Db,
+    payment_id: &str,
+) -> Result<Vec<ProcessedTransaction>> {
+    let rows = sqlx::query(
+        "SELECT tx_hash, operation_index, amount_stroops, created_at
+         FROM processed_transactions WHERE payment_id = ?
+         ORDER BY created_at ASC, tx_hash ASC, operation_index ASC",
+    )
+    .bind(payment_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .iter()
+        .map(|row| ProcessedTransaction {
+            tx_hash: row.get("tx_hash"),
+            operation_index: row.get("operation_index"),
+            amount_stroops: row.get("amount_stroops"),
+            recorded_at: row.get("created_at"),
+        })
+        .collect())
 }
 
 /// Read a value from the durable key/value state table, if present.
@@ -1752,6 +1781,14 @@ pub async fn list_redrivable_deliveries(
     backoff_initial_secs: i64,
     backoff_max_secs: i64,
 ) -> Result<Vec<WebhookDelivery>> {
+    sqlx::query(
+        "UPDATE webhook_deliveries SET status = 'failed', claimed_at = NULL
+         WHERE status = 'sending' AND claimed_at IS NOT NULL
+           AND datetime(claimed_at, '+' || ? || ' seconds') <= datetime('now')",
+    )
+    .bind(grace_secs)
+    .execute(pool)
+    .await?;
     let rows = sqlx::query(
         "SELECT id, payment_id, url, payload, event_type, status, attempts, manual_attempts, last_attempt, acknowledged_at, claimed_at, created_at
          FROM webhook_deliveries
@@ -2051,6 +2088,10 @@ pub struct ApiKeyInfo {
     pub created_at: String,
     pub last_used_at: Option<String>,
     pub revoked_at: Option<String>,
+    pub expires_at: Option<String>,
+    /// True once `expires_at` has passed. Computed by the database against the
+    /// same clock `find_merchant_by_key` uses, so the two always agree.
+    pub expired: bool,
 }
 
 /// Characters of the raw key kept in `prefix` for display.
@@ -2075,29 +2116,35 @@ pub fn generate_api_key() -> (String, String) {
 }
 
 /// Store a new API key for a merchant. Only the digest is persisted.
+///
+/// `expires_at` is a Unix timestamp (seconds, UTC); `None` means the key never
+/// expires. It is stored in the same `YYYY-MM-DDTHH:MM:SSZ` form as every other
+/// timestamp so it compares correctly against `strftime('now')` in SQL.
 pub async fn create_api_key(
     pool: &Db,
     merchant_id: &str,
     raw_key: &str,
     prefix: &str,
     label: Option<&str>,
+    expires_at: Option<i64>,
 ) -> Result<String> {
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
-        "INSERT INTO api_keys (id, merchant_id, key_hash, prefix, label)
-         VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO api_keys (id, merchant_id, key_hash, prefix, label, expires_at)
+         VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', ?, 'unixepoch'))",
     )
     .bind(&id)
     .bind(merchant_id)
     .bind(hash_api_key(raw_key))
     .bind(prefix)
     .bind(label)
+    .bind(expires_at)
     .execute(pool)
     .await?;
     Ok(id)
 }
 
-/// Resolve a raw API key to its merchant, rejecting revoked keys.
+/// Resolve a raw API key to its merchant, rejecting revoked and expired keys.
 ///
 /// Also refreshes `last_used_at`, but at most once a minute per key: this runs
 /// on every authenticated request, and SQLite takes a write lock for each
@@ -2108,7 +2155,10 @@ pub async fn find_merchant_by_key(pool: &Db, raw_key: &str) -> Result<Option<Str
     let hash = hash_api_key(raw_key);
 
     let row: Option<(String, String)> = sqlx::query_as(
-        "SELECT id, merchant_id FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL",
+        "SELECT id, merchant_id FROM api_keys
+          WHERE key_hash = ?
+            AND revoked_at IS NULL
+            AND (expires_at IS NULL OR expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
     )
     .bind(&hash)
     .fetch_optional(pool)
@@ -2142,7 +2192,8 @@ pub async fn find_merchant_by_key(pool: &Db, raw_key: &str) -> Result<Option<Str
 /// Every key issued to a merchant, newest first, including revoked ones so the
 /// history stays visible.
 pub async fn list_api_keys(pool: &Db, merchant_id: &str) -> Result<Vec<ApiKeyInfo>> {
-    /// (id, prefix, label, created_at, last_used_at, revoked_at) as selected below.
+    /// (id, prefix, label, created_at, last_used_at, revoked_at, expires_at, expired)
+    /// as selected below.
     type KeyRow = (
         String,
         String,
@@ -2150,10 +2201,14 @@ pub async fn list_api_keys(pool: &Db, merchant_id: &str) -> Result<Vec<ApiKeyInf
         String,
         Option<String>,
         Option<String>,
+        Option<String>,
+        bool,
     );
 
     let rows: Vec<KeyRow> = sqlx::query_as(
-        "SELECT id, prefix, label, created_at, last_used_at, revoked_at
+        "SELECT id, prefix, label, created_at, last_used_at, revoked_at, expires_at,
+                (expires_at IS NOT NULL
+                 AND expires_at <= strftime('%Y-%m-%dT%H:%M:%SZ','now')) AS expired
                FROM api_keys WHERE merchant_id = ? ORDER BY created_at DESC, id DESC",
     )
     .bind(merchant_id)
@@ -2163,13 +2218,17 @@ pub async fn list_api_keys(pool: &Db, merchant_id: &str) -> Result<Vec<ApiKeyInf
     Ok(rows
         .into_iter()
         .map(
-            |(id, prefix, label, created_at, last_used_at, revoked_at)| ApiKeyInfo {
-                id,
-                prefix,
-                label,
-                created_at,
-                last_used_at,
-                revoked_at,
+            |(id, prefix, label, created_at, last_used_at, revoked_at, expires_at, expired)| {
+                ApiKeyInfo {
+                    id,
+                    prefix,
+                    label,
+                    created_at,
+                    last_used_at,
+                    revoked_at,
+                    expires_at,
+                    expired,
+                }
             },
         )
         .collect())
@@ -2230,8 +2289,9 @@ pub async fn revoke_api_key(
             AND merchant_id = ?
             AND revoked_at IS NULL
             AND (SELECT COUNT(*) FROM api_keys
-                  WHERE merchant_id = ? AND revoked_at IS NULL) > 1
-          RETURNING revoked_at",
+                  WHERE merchant_id = ? AND revoked_at IS NULL
+                    AND (expires_at IS NULL
+                         OR expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now'))) > 1",
     )
     .bind(key_id)
     .bind(merchant_id)
@@ -2390,7 +2450,7 @@ mod tests {
             .await
             .expect("creating merchant m1 should succeed");
         let (raw2, prefix2) = generate_api_key();
-        create_api_key(&pool, "m1", &raw2, &prefix2, None)
+        create_api_key(&pool, "m1", &raw2, &prefix2, None, None)
             .await
             .expect("creating a second API key for the merchant should succeed");
 

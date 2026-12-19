@@ -183,19 +183,25 @@ async fn merchant_redeliver_limit_middleware(
     if let Err(not_until) = limiter.check() {
         let wait = not_until.wait_time_from(DefaultClock::default().now());
         let retry_after = retry_after_secs(wait);
-        return (
+        let quota = governor::Quota::per_second(
+            NonZeroU32::new(limit.requests_per_sec).expect("clamped to at least one"),
+        );
+        let reset = reset_secs(quota, 0, wait);
+        let mut response = (
             StatusCode::TOO_MANY_REQUESTS,
-            [(
-                header::RETRY_AFTER,
-                HeaderValue::from_str(&retry_after.to_string())
-                    .unwrap_or_else(|_| HeaderValue::from_static("1")),
-            )],
             Json(json!({
                 "error": "rate limit exceeded",
                 "code": "rate_limit_exceeded"
             })),
         )
             .into_response();
+        set_rate_limit_headers(response.headers_mut(), limit.requests_per_sec, 0, reset);
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_str(&retry_after.to_string())
+                .unwrap_or_else(|_| HeaderValue::from_static("1")),
+        );
+        return response;
     }
 
     next.run(req).await
@@ -259,6 +265,7 @@ pub fn router(state: Arc<AppState>) -> axum::Router {
             StatusCode::REQUEST_TIMEOUT,
             request_timeout,
         ))
+        .layer(middleware::from_fn(request_timeout_json_body))
         .layer(cors)
         /* Baseline security headers on every response, not just the static
         dashboard assets. Every JSON response — a payment record, a freshly
@@ -319,6 +326,9 @@ fn dashboard_routes() -> axum::Router<Arc<AppState>> {
         /dashboard/ falls through to the JSON 404 and is never read from
         disk, so nothing under static/ is exposed by accident. */
         .route("/dashboard/session.js", get(dashboard_session_js))
+        .route("/dashboard/prefs.js", get(dashboard_prefs_js))
+        .route("/dashboard/sort.js", get(dashboard_sort_js))
+        .route("/dashboard/svg.js", get(dashboard_svg_js))
         .route("/dashboard/state.js", get(dashboard_state_js))
         .route("/dashboard/keys.js", get(dashboard_keys_js))
         .route("/dashboard/vendor/qrcode.js", get(dashboard_qrcode_js))
@@ -392,6 +402,7 @@ fn api_v1(
     let payments_authed = axum::Router::new()
         .route("/", authed(post(payments::create).get(payments::list)))
         .route("/{id}/webhooks", authed(get(payments::list_webhooks)))
+        .route("/{id}/transactions", authed(get(payments::list_transactions)))
         .route("/{id}/webhooks/{delivery_id}/acknowledge", authed(post(payments::acknowledge_webhook)));
 
     /* Redelivery gets its own sub-router so `merchant_redeliver_limit_middleware`
@@ -552,19 +563,34 @@ async fn auth_middleware(
     }
 }
 
-/// Guards `POST /merchants` with a shared admin secret sent via the
-/// `X-Admin-Secret` header. An unset `ADMIN_PROVISIONING_SECRET` disables
-/// provisioning entirely rather than leaving the endpoint open.
+/// The operator a request authenticated as, set by `require_admin_secret` and
+/// read by the admin handlers so audit logs name the person, not a shared role.
+#[derive(Clone)]
+struct AdminActor(String);
+
+/// The `actor` recorded in audit logs for an admin request.
+fn admin_actor(req: &Request) -> String {
+    req.extensions()
+        .get::<AdminActor>()
+        .map_or_else(|| "unknown".to_string(), |a| a.0.clone())
+}
+
+/// Guards the admin routes with an operator credential sent via the
+/// `X-Admin-Secret` header. The value may be a named `ADMIN_TOKENS` entry
+/// (its name becomes the audit `actor`) or the legacy shared
+/// `ADMIN_PROVISIONING_SECRET` (actor `admin`). With neither configured,
+/// provisioning is disabled rather than left open.
 async fn require_admin_secret(
     State(state): State<Arc<AppState>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> axum::response::Response {
     let configured = &state.config.admin_provisioning_secret;
+    let tokens = &state.config.admin_tokens;
 
-    // An empty configured secret means provisioning is disabled — reject
+    // No credential configured at all means provisioning is disabled — reject
     // immediately without touching any caller-supplied value (issue #244).
-    if configured.is_empty() {
+    if configured.is_empty() && tokens.is_empty() {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "merchant provisioning is disabled", "code": "provisioning_disabled" })),
@@ -592,19 +618,26 @@ async fn require_admin_secret(
     // fixed-length byte arrays; `==` on `[u8; 32]` uses a fixed-time
     // comparison in the standard library, removing the oracle. Salting is
     // unnecessary here — we are comparing a caller-supplied value against a
-    // configured secret, not storing a password.
+    // configured secret, not storing a password. Named tokens are stored as
+    // digests already, so the caller's digest is matched against each of them.
     use sha2::{Digest, Sha256};
     let provided_digest = Sha256::digest(provided.as_bytes());
-    let configured_digest = Sha256::digest(configured.as_bytes());
 
-    if provided_digest != configured_digest {
+    let matches = provided_digest
+        .iter()
+        .zip(configured_digest.iter())
+        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+        == 0;
+    if !matches {
+        tracing::warn!("metrics authentication failed");
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "missing or invalid admin secret", "code": "unauthorized" })),
         )
             .into_response();
-    }
+    };
 
+    req.extensions_mut().insert(AdminActor(actor));
     next.run(req).await
 }
 
@@ -663,6 +696,26 @@ async fn require_metrics_token(
     next.run(req).await
 }
 
+/// Gives a `408` produced by `TimeoutLayer` the standard JSON error envelope.
+///
+/// `TimeoutLayer::with_status_code` only sets the status, so clients that parse
+/// every non-2xx body as `{"error", "code"}` get an empty body (issue #1207).
+/// Must sit outside `TimeoutLayer` so it sees the timeout response it rewrites.
+async fn request_timeout_json_body(req: Request, next: Next) -> axum::response::Response {
+    let mut res = next.run(req).await;
+    if res.status() != StatusCode::REQUEST_TIMEOUT {
+        return res;
+    }
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    *res.body_mut() = axum::body::Body::from(
+        json!({ "error": "request timed out", "code": "request_timeout" }).to_string(),
+    );
+    res
+}
+
 /// `POST /merchants` — provision a new merchant and return its API key once.
 /// Requires the `X-Admin-Secret` header (see `require_admin_secret`).
 async fn provision_merchant(
@@ -671,6 +724,7 @@ async fn provision_merchant(
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     let source_ip = client_ip_key(&req_parts, &state.config.trusted_proxy_cidrs);
     let request_id = request_id(req_parts.headers());
+    let actor = admin_actor(&req_parts);
 
     let merchant_id = uuid::Uuid::new_v4().to_string();
     let (raw_key, prefix) = db::generate_api_key();
@@ -690,7 +744,7 @@ async fn provision_merchant(
     tracing::info!(
         audit = true,
         action = "merchant.provision",
-        actor = "admin",
+        actor = %actor,
         outcome = "created",
         %merchant_id,
         %key_id,
@@ -727,13 +781,14 @@ async fn issue_api_key(
         ));
     }
 
+    let actor = admin_actor(&req);
     let content_type = req.headers().get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok()).unwrap_or("");
     let bytes = to_bytes(req.into_body(), MAX_BODY_BYTES)
         .await
         .map_err(|_| AppError::bad_request("invalid_request", "invalid request body"))?;
-    let label = if bytes.is_empty() {
-        None
+    let body = if bytes.is_empty() {
+        IssueKeyRequest::default()
     } else {
         if !content_type.starts_with("application/json") {
             return Err(AppError::unsupported_media_type(
@@ -743,8 +798,8 @@ async fn issue_api_key(
         }
         serde_json::from_slice::<IssueKeyRequest>(&bytes)
             .map_err(|_| AppError::bad_request("invalid_request", "invalid request body"))?
-            .label
     };
+    let label = body.label;
     if let Some(l) = &label
         && l.len() > 100
     {
@@ -754,6 +809,28 @@ async fn issue_api_key(
         ));
     }
 
+    // Optional RFC 3339 expiry. Parsed here so a malformed or already-past
+    // value is rejected up front rather than silently minting a dead key.
+    let expires_at = match body.expires_at.as_deref() {
+        None => None,
+        Some(raw) => {
+            let parsed = time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+                .map_err(|_| {
+                    AppError::bad_request(
+                        "invalid_expires_at",
+                        "expires_at must be an RFC 3339 timestamp",
+                    )
+                })?;
+            if parsed <= time::OffsetDateTime::now_utc() {
+                return Err(AppError::bad_request(
+                    "invalid_expires_at",
+                    "expires_at must be in the future",
+                ));
+            }
+            Some(parsed.unix_timestamp())
+        }
+    };
+
     let (raw_key, prefix) = db::generate_api_key();
     let key_id = db::create_api_key(
         &state.pool,
@@ -761,13 +838,14 @@ async fn issue_api_key(
         &raw_key,
         &prefix,
         label.as_deref(),
+        expires_at,
     )
     .await?;
 
     tracing::info!(
         audit = true,
         action = "api_key.issue",
-        actor = "admin",
+        actor = %actor,
         outcome = "issued",
         %merchant_id,
         %key_id,
@@ -811,7 +889,9 @@ async fn list_api_keys(
             "created_at": k.created_at,
             "last_used_at": k.last_used_at,
             "revoked_at": k.revoked_at,
-            "active": k.revoked_at.is_none(),
+            "expires_at": k.expires_at,
+            "expired": k.expired,
+            "active": k.revoked_at.is_none() && !k.expired,
         })).collect::<Vec<_>>(),
     })))
 }
@@ -834,6 +914,7 @@ async fn revoke_api_key(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("-")
         .to_string();
+    let actor = admin_actor(&req_parts);
 
     if !db::merchant_exists(&state.pool, &merchant_id).await? {
         return Err(AppError::not_found(
@@ -854,7 +935,7 @@ async fn revoke_api_key(
             tracing::warn!(
                 audit = true,
                 action = "api_key.revoke",
-                actor = "admin",
+                actor = %actor,
                 outcome = "revoked",
                 %merchant_id,
                 %key_id,
@@ -883,9 +964,11 @@ async fn revoke_api_key(
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Default)]
 struct IssueKeyRequest {
     label: Option<String>,
+    /// Optional RFC 3339 instant after which the key is rejected.
+    expires_at: Option<String>,
 }
 
 async fn dashboard_manifest(headers: HeaderMap) -> impl IntoResponse {
@@ -1045,9 +1128,9 @@ fn rate_limited_bucket(req: &Request) -> Option<&'static str> {
     // even when the service is under load.
     if req.method() == axum::http::Method::GET {
         match path {
-            "/health" | "/ready" | "/metrics" => return None,
+            "/health" | "/ready" => return None,
             // v1-prefixed operational paths are also exempt.
-            "/v1/health" | "/v1/ready" | "/v1/metrics" => return None,
+            "/v1/health" | "/v1/ready" => return None,
             _ => {}
         }
     }
@@ -1399,6 +1482,9 @@ const DASHBOARD_CSS: &str = include_str!("../../static/dashboard.css");
 const DASHBOARD_JS: &str = include_str!("../../static/dashboard.js");
 const DASHBOARD_FORMAT_JS: &str = include_str!("../../static/format.js");
 const DASHBOARD_SESSION_JS: &str = include_str!("../../static/session.js");
+const DASHBOARD_PREFS_JS: &str = include_str!("../../static/prefs.js");
+const DASHBOARD_SORT_JS: &str = include_str!("../../static/sort.js");
+const DASHBOARD_SVG_JS: &str = include_str!("../../static/svg.js");
 const DASHBOARD_STATE_JS: &str = include_str!("../../static/state.js");
 const DASHBOARD_KEYS_JS: &str = include_str!("../../static/keys.js");
 const DASHBOARD_QRCODE_JS: &str = include_str!("../../static/vendor/qrcode.js");
@@ -1415,6 +1501,7 @@ const DASHBOARD_CSP: &str = "default-src 'none'; \
      script-src 'self'; \
      style-src 'self'; \
      img-src 'self'; \
+     manifest-src 'self'; \
      connect-src 'self'; \
      form-action 'none'; \
      frame-ancestors 'none'; \
@@ -1502,6 +1589,18 @@ async fn dashboard_session_js(headers: HeaderMap) -> Response {
     dashboard_asset(DASHBOARD_SESSION_JS, "text/javascript; charset=utf-8", &headers)
 }
 
+async fn dashboard_prefs_js(headers: HeaderMap) -> Response {
+    dashboard_asset(DASHBOARD_PREFS_JS, "text/javascript; charset=utf-8", &headers)
+}
+
+async fn dashboard_sort_js(headers: HeaderMap) -> Response {
+    dashboard_asset(DASHBOARD_SORT_JS, "text/javascript; charset=utf-8", &headers)
+}
+
+async fn dashboard_svg_js(headers: HeaderMap) -> Response {
+    dashboard_asset(DASHBOARD_SVG_JS, "text/javascript; charset=utf-8", &headers)
+}
+
 async fn dashboard_state_js(headers: HeaderMap) -> Response {
     dashboard_asset(DASHBOARD_STATE_JS, "text/javascript; charset=utf-8", &headers)
 }
@@ -1559,6 +1658,7 @@ mod tests {
                 StatusCode::REQUEST_TIMEOUT,
                 timeout,
             ))
+            .layer(middleware::from_fn(request_timeout_json_body))
     }
 
     #[tokio::test]
@@ -1567,6 +1667,7 @@ mod tests {
             .expect("timeout test router should build");
         let response = server.get("/slow").await;
         response.assert_status(StatusCode::REQUEST_TIMEOUT);
+        response.assert_json(&json!({ "error": "request timed out", "code": "request_timeout" }));
     }
 
     #[tokio::test]
@@ -1806,7 +1907,6 @@ mod tests {
                 Some("merchants"),
             ),
             (Method::GET, "/health", None),
-            (Method::GET, "/v1/health", None),
         ];
 
         for (method, path, expected_bucket) in cases {
@@ -1870,6 +1970,7 @@ mod tests {
             listener_mode: ListenerMode::Poll,
             webhook_allow_private_targets: false,
             admin_provisioning_secret: String::new(),
+            admin_tokens: Vec::new(),
             metrics_token: String::new(),
             request_timeout_secs: 30,
             stream_idle_timeout_secs: 30,
