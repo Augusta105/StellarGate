@@ -183,19 +183,25 @@ async fn merchant_redeliver_limit_middleware(
     if let Err(not_until) = limiter.check() {
         let wait = not_until.wait_time_from(DefaultClock::default().now());
         let retry_after = retry_after_secs(wait);
-        return (
+        let quota = governor::Quota::per_second(
+            NonZeroU32::new(limit.requests_per_sec).expect("clamped to at least one"),
+        );
+        let reset = reset_secs(quota, 0, wait);
+        let mut response = (
             StatusCode::TOO_MANY_REQUESTS,
-            [(
-                header::RETRY_AFTER,
-                HeaderValue::from_str(&retry_after.to_string())
-                    .unwrap_or_else(|_| HeaderValue::from_static("1")),
-            )],
             Json(json!({
                 "error": "rate limit exceeded",
                 "code": "rate_limit_exceeded"
             })),
         )
             .into_response();
+        set_rate_limit_headers(response.headers_mut(), limit.requests_per_sec, 0, reset);
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_str(&retry_after.to_string())
+                .unwrap_or_else(|_| HeaderValue::from_static("1")),
+        );
+        return response;
     }
 
     next.run(req).await
@@ -319,6 +325,9 @@ fn dashboard_routes() -> axum::Router<Arc<AppState>> {
         /dashboard/ falls through to the JSON 404 and is never read from
         disk, so nothing under static/ is exposed by accident. */
         .route("/dashboard/session.js", get(dashboard_session_js))
+        .route("/dashboard/prefs.js", get(dashboard_prefs_js))
+        .route("/dashboard/sort.js", get(dashboard_sort_js))
+        .route("/dashboard/svg.js", get(dashboard_svg_js))
         .route("/dashboard/state.js", get(dashboard_state_js))
         .route("/dashboard/keys.js", get(dashboard_keys_js))
         .route("/dashboard/vendor/qrcode.js", get(dashboard_qrcode_js))
@@ -598,7 +607,13 @@ async fn require_admin_secret(
     let provided_digest = Sha256::digest(provided.as_bytes());
     let configured_digest = Sha256::digest(configured.as_bytes());
 
-    if provided_digest != configured_digest {
+    let matches = provided_digest
+        .iter()
+        .zip(configured_digest.iter())
+        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+        == 0;
+    if !matches {
+        tracing::warn!("metrics authentication failed");
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "missing or invalid admin secret", "code": "unauthorized" })),
@@ -1041,9 +1056,9 @@ fn rate_limited_bucket(req: &Request) -> Option<&'static str> {
     // even when the service is under load.
     if req.method() == axum::http::Method::GET {
         match path {
-            "/health" | "/ready" | "/metrics" => return None,
+            "/health" | "/ready" => return None,
             // v1-prefixed operational paths are also exempt.
-            "/v1/health" | "/v1/ready" | "/v1/metrics" => return None,
+            "/v1/health" | "/v1/ready" => return None,
             _ => {}
         }
     }
@@ -1395,6 +1410,9 @@ const DASHBOARD_CSS: &str = include_str!("../../static/dashboard.css");
 const DASHBOARD_JS: &str = include_str!("../../static/dashboard.js");
 const DASHBOARD_FORMAT_JS: &str = include_str!("../../static/format.js");
 const DASHBOARD_SESSION_JS: &str = include_str!("../../static/session.js");
+const DASHBOARD_PREFS_JS: &str = include_str!("../../static/prefs.js");
+const DASHBOARD_SORT_JS: &str = include_str!("../../static/sort.js");
+const DASHBOARD_SVG_JS: &str = include_str!("../../static/svg.js");
 const DASHBOARD_STATE_JS: &str = include_str!("../../static/state.js");
 const DASHBOARD_KEYS_JS: &str = include_str!("../../static/keys.js");
 const DASHBOARD_QRCODE_JS: &str = include_str!("../../static/vendor/qrcode.js");
@@ -1411,6 +1429,7 @@ const DASHBOARD_CSP: &str = "default-src 'none'; \
      script-src 'self'; \
      style-src 'self'; \
      img-src 'self'; \
+     manifest-src 'self'; \
      connect-src 'self'; \
      form-action 'none'; \
      frame-ancestors 'none'; \
@@ -1496,6 +1515,18 @@ async fn dashboard_format_js(headers: HeaderMap) -> Response {
 
 async fn dashboard_session_js(headers: HeaderMap) -> Response {
     dashboard_asset(DASHBOARD_SESSION_JS, "text/javascript; charset=utf-8", &headers)
+}
+
+async fn dashboard_prefs_js(headers: HeaderMap) -> Response {
+    dashboard_asset(DASHBOARD_PREFS_JS, "text/javascript; charset=utf-8", &headers)
+}
+
+async fn dashboard_sort_js(headers: HeaderMap) -> Response {
+    dashboard_asset(DASHBOARD_SORT_JS, "text/javascript; charset=utf-8", &headers)
+}
+
+async fn dashboard_svg_js(headers: HeaderMap) -> Response {
+    dashboard_asset(DASHBOARD_SVG_JS, "text/javascript; charset=utf-8", &headers)
 }
 
 async fn dashboard_state_js(headers: HeaderMap) -> Response {

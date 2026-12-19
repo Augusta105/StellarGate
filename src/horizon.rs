@@ -76,6 +76,13 @@ const STREAM_CURSOR_KEY: &str = "horizon_stream_cursor";
 /// How many payment records to request per Horizon page while catching up.
 const PAGE_LIMIT: u32 = 200;
 
+/// Largest amount of not-yet-terminated SSE data the stream listener will hold.
+/// Horizon payment events are a few KB, so 1 MiB is generous. An upstream that
+/// never sends a blank line (a proxy's HTML error page, a hostile URL) would
+/// otherwise grow the buffer without bound until the process is OOM-killed
+/// (issue #1176).
+const MAX_STREAM_BUFFER_BYTES: usize = 1024 * 1024;
+
 /// A single payment operation as returned by Horizon, with the embedded
 /// transaction (requested via `join=transactions`) so we can read its memo.
 #[derive(Debug, Clone, Deserialize)]
@@ -1852,6 +1859,26 @@ async fn stream_once(
         .await?
         .error_for_status()?;
 
+    /* Refuse a non-SSE body (e.g. an HTML error page served with 200) before
+    reading it as an event stream. */
+    let is_sse = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("text/event-stream")
+        });
+    if !is_sse {
+        return Err(anyhow::anyhow!(
+            "Horizon stream responded without Content-Type text/event-stream; \
+             treating the connection as failed"
+        ));
+    }
+
     let mut stream = resp.bytes_stream();
     /* Accumulate raw bytes (not lossily-decoded str) so multibyte characters
     split across chunk boundaries are never corrupted. */
@@ -1876,6 +1903,16 @@ async fn stream_once(
             let block: Vec<u8> = buf.drain(..end).collect();
             let text = String::from_utf8_lossy(&block);
             handle_stream_event(state, &text, cursor).await;
+        }
+
+        /* Only an unterminated partial event can remain here. If it has grown
+        past the cap, the upstream is not framing events as SSE; drop the
+        connection so the caller reconnects with backoff. */
+        if buf.len() > MAX_STREAM_BUFFER_BYTES {
+            return Err(anyhow::anyhow!(
+                "Horizon stream buffered more than {MAX_STREAM_BUFFER_BYTES} bytes \
+                 without an event terminator; dropping the connection"
+            ));
         }
     }
 
