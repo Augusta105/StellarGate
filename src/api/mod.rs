@@ -259,6 +259,7 @@ pub fn router(state: Arc<AppState>) -> axum::Router {
             StatusCode::REQUEST_TIMEOUT,
             request_timeout,
         ))
+        .layer(middleware::from_fn(request_timeout_json_body))
         .layer(cors)
         /* Baseline security headers on every response, not just the static
         dashboard assets. Every JSON response — a payment record, a freshly
@@ -690,6 +691,26 @@ async fn require_metrics_token(
     }
 
     next.run(req).await
+}
+
+/// Gives a `408` produced by `TimeoutLayer` the standard JSON error envelope.
+///
+/// `TimeoutLayer::with_status_code` only sets the status, so clients that parse
+/// every non-2xx body as `{"error", "code"}` get an empty body (issue #1207).
+/// Must sit outside `TimeoutLayer` so it sees the timeout response it rewrites.
+async fn request_timeout_json_body(req: Request, next: Next) -> axum::response::Response {
+    let mut res = next.run(req).await;
+    if res.status() != StatusCode::REQUEST_TIMEOUT {
+        return res;
+    }
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    *res.body_mut() = axum::body::Body::from(
+        json!({ "error": "request timed out", "code": "request_timeout" }).to_string(),
+    );
+    res
 }
 
 /// `POST /merchants` — provision a new merchant and return its API key once.
@@ -1584,6 +1605,7 @@ mod tests {
                 StatusCode::REQUEST_TIMEOUT,
                 timeout,
             ))
+            .layer(middleware::from_fn(request_timeout_json_body))
     }
 
     #[tokio::test]
@@ -1592,6 +1614,7 @@ mod tests {
             .expect("timeout test router should build");
         let response = server.get("/slow").await;
         response.assert_status(StatusCode::REQUEST_TIMEOUT);
+        response.assert_json(&json!({ "error": "request timed out", "code": "request_timeout" }));
     }
 
     #[tokio::test]
