@@ -121,6 +121,7 @@ async fn main() -> Result<()> {
 
     if state.config.gateway_configured() {
         report_trustlines(&state).await;
+        report_stranded_intents(&state).await;
     }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -295,6 +296,25 @@ fn http_client(timeout: Duration) -> Result<reqwest::Client> {
 async fn report_trustlines(state: &Arc<AppState>) {
     if let Err(e) = horizon::check_trustlines(state).await {
         warn!(error = %e, "could not verify gateway trustlines at startup");
+    }
+}
+
+/// Advisory only: open intents created against a previous gateway account are
+/// never watched by the poller or stream, so their payments silently strand.
+/// Warn loudly so the operator can finish or expire them (see README, "Rotating
+/// the gateway account").
+async fn report_stranded_intents(state: &Arc<AppState>) {
+    match db::count_open_intents_not_at(&state.pool, &state.config.gateway_public).await {
+        Ok(0) => {}
+        Ok(count) => warn!(
+            count,
+            gateway = %state.config.gateway_public,
+            "open payment intents point at a different destination than STELLAR_GATEWAY_PUBLIC; \
+             they will never be detected and will expire unpaid. If the gateway account was \
+             rotated, keep the old account watched until these intents expire (README, \
+             \"Rotating the gateway account\")"
+        ),
+        Err(e) => warn!(error = %e, "could not check open intents against the gateway account"),
     }
 }
 

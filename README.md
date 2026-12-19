@@ -401,6 +401,29 @@ XLM free to cover one per asset.
 > is a different asset entirely, and a trustline to it will not make payments in
 > the configured one succeed.
 
+### Rotating the gateway account
+
+Each payment intent stores its `destination_address` when it is created. The
+poller and the payment stream only watch the account in `STELLAR_GATEWAY_PUBLIC`,
+so an intent still open against the **old** account can never be matched once
+you switch. Payers who pay it are not credited, and the intent expires.
+
+Rotation procedure:
+
+1. Before changing the variable, check for open intents on the old account.
+   StellarGate logs this at boot as a `WARN` when open `pending`/`underpaid`
+   intents point at a different destination than `STELLAR_GATEWAY_PUBLIC`.
+2. Prefer to wait: stop creating new intents for the merchant, then let open
+   intents reach their TTL and expire, or let payers finish.
+3. Keep the old account watched until those intents are gone. Nothing in
+   StellarGate watches two accounts at once, so either run the old account on a
+   second instance with the old `STELLAR_GATEWAY_PUBLIC` until its intents expire,
+   or reconcile any payments that land on the old account by hand.
+4. Only then set the new `STELLAR_GATEWAY_PUBLIC`, redeploy, and re-check the
+   trustlines for the new account (see [Trustlines](#trustlines)).
+
+The startup check is advisory: it does not stop the gateway from booting.
+
 ### Settlement
 
 | Variable | Description | Default |
