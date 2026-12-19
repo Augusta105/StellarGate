@@ -1745,6 +1745,7 @@ pub async fn run_stream_listener(
     let mut checkpoint = CursorCheckpoint::new(&cursor);
     let idle_timeout = Duration::from_secs(state.config.stream_idle_timeout_secs);
     let mut first_connection = true;
+    let mut cursor_rejects = CursorRejectTracker::default();
 
     loop {
         if !first_connection {
@@ -1758,11 +1759,15 @@ pub async fn run_stream_listener(
         first_connection = false;
 
         let cursor_before = cursor.clone();
+        let mut cursor_rejected = false;
         let shutdown_requested = tokio::select! {
             result = stream_once(&state, &client, &mut cursor, &mut checkpoint, idle_timeout) => {
                 match result {
                     Ok(()) => debug!("Horizon stream closed by server; reconnecting"),
-                    Err(e) => warn!(error = %e, "Horizon stream dropped; reconnecting"),
+                    Err(e) => {
+                        cursor_rejected = is_cursor_rejection(&e);
+                        warn!(error = %e, "Horizon stream dropped; reconnecting");
+                    }
                 }
                 false
             }
@@ -1778,6 +1783,28 @@ pub async fn run_stream_listener(
         checkpoint.flush(&state, &cursor).await;
         if shutdown_requested {
             return TaskExit::ShutdownRequested;
+        }
+
+        /* Issue #1177: a cursor Horizon keeps rejecting with a 4xx (outside its
+        history, or from another network) would otherwise be retried forever.
+        After the same threshold the poller uses, re-baseline the stream. */
+        if cursor_rejected {
+            if cursor_rejects.observe(Some(cursor.clone())) {
+                state.horizon_metrics.record_repeated_cursor_4xx();
+                let rejected = std::mem::take(&mut cursor);
+                cursor = stream_fallback_cursor(&state, &rejected).await;
+                warn!(
+                    rejected_cursor = %rejected,
+                    fallback_cursor = %cursor,
+                    threshold = REPEATED_CURSOR_4XX_THRESHOLD,
+                    "Horizon repeatedly rejected the stream cursor with a 4xx; \
+                     re-baselining the stream"
+                );
+                checkpoint.flush(&state, &cursor).await;
+                cursor_rejects.reset();
+            }
+        } else {
+            cursor_rejects.reset();
         }
 
         if cursor != cursor_before {
@@ -1822,6 +1849,26 @@ async fn stream_starting_cursor(state: &Arc<AppState>) -> String {
         }
     }
     info!("no persisted cursor; stream listener baselining at the live edge");
+    "now".to_string()
+}
+
+/// Whether a stream failure is Horizon rejecting the cursor itself: a non-rate-
+/// limit 4xx. A `429`/`503` is back-off, not a bad cursor, and any other error
+/// (network drop, idle timeout) says nothing about the cursor.
+fn is_cursor_rejection(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<HorizonHttpError>()
+        .is_some_and(|he| he.status.is_client_error() && !he.is_rate_limited())
+}
+
+/// Pick the cursor to re-baseline the stream on after `rejected` repeatedly
+/// failed (issue #1177): the poller's cursor when it is a different position,
+/// otherwise the live edge (`"now"`).
+async fn stream_fallback_cursor(state: &Arc<AppState>, rejected: &str) -> String {
+    match db::get_state(&state.pool, PAYMENT_CURSOR_KEY).await {
+        Ok(Some(cursor)) if cursor != rejected => return cursor,
+        Ok(_) => {}
+        Err(e) => warn!(error = %e, "could not read poller cursor for stream fallback"),
+    }
     "now".to_string()
 }
 
@@ -1913,8 +1960,22 @@ async fn stream_once(
         .get(url)
         .header("Accept", "text/event-stream")
         .send()
-        .await?
-        .error_for_status()?;
+        .await?;
+
+    /* A non-2xx is a typed HorizonHttpError (as in fetch_recent_payments), so
+    the listener can tell a rejected cursor (issue #1177) from a dropped
+    connection. */
+    let status = resp.status();
+    if !status.is_success() {
+        let retry_after = parse_retry_after(resp.headers());
+        let body = resp.text().await.unwrap_or_default();
+        return Err(HorizonHttpError {
+            status,
+            retry_after,
+            body,
+        }
+        .into());
+    }
 
     let mut stream = resp.bytes_stream();
     /* Accumulate raw bytes (not lossily-decoded str) so multibyte characters
@@ -2585,6 +2646,64 @@ mod tests {
 
         shutdown_tx.send(true).unwrap();
         poller.await.unwrap();
+    }
+
+    /// Issue #1177: Horizon answers 400 for the stream's persisted cursor. After
+    /// three such failures at one position, the stream re-baselines on the
+    /// poller's cursor, persists it, and reconnects there instead of retrying
+    /// the rejected cursor forever.
+    #[tokio::test]
+    async fn stream_rebaselines_after_repeated_cursor_4xx() {
+        use wiremock::matchers::{method, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(query_param("cursor", "stale"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("cursor too old"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(query_param("cursor", "100"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let mut cfg = crate::expiry::tests::test_config(true);
+        cfg.horizon_url = server.uri();
+        let state = Arc::new(crate::expiry::tests::memory_state(cfg).await);
+        db::set_state(&state.pool, STREAM_CURSOR_KEY, "stale")
+            .await
+            .unwrap();
+        db::set_state(&state.pool, PAYMENT_CURSOR_KEY, "100")
+            .await
+            .unwrap();
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let listener = tokio::spawn(run_stream_listener(state.clone(), shutdown_rx));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let saved = db::get_state(&state.pool, STREAM_CURSOR_KEY)
+                .await
+                .unwrap();
+            if saved.as_deref() == Some("100") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "stream never re-baselined off the rejected cursor (saved: {saved:?})"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            state.horizon_metrics.repeated_cursor_4xx(),
+            1,
+            "one repeated-cursor incident"
+        );
+
+        shutdown_tx.send(true).unwrap();
+        listener.await.unwrap();
     }
 
     #[test]
