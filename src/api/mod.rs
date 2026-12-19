@@ -251,6 +251,9 @@ pub fn router(state: Arc<AppState>) -> axum::Router {
         .layer(TraceLayer::new_for_http())
         .layer(SetRequestIdLayer::x_request_id(MakeValidatedRequestId))
         .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
+        /* Outside the limit layer so it sees the bare 413 that tower-http
+        returns for an oversized Content-Length, before any handler runs. */
+        .layer(middleware::from_fn(payload_too_large_json))
         .layer(middleware::from_fn_with_state(
             rate_limit,
             rate_limit_middleware,
@@ -1532,6 +1535,24 @@ async fn not_found() -> impl IntoResponse {
     )
 }
 
+/// Replace tower-http's plain-text `413` (from `RequestBodyLimitLayer`) with
+/// the standard `{"error", "code"}` envelope. Only the status is inspected, so
+/// any other 413 would be rewritten too; no handler here returns one.
+async fn payload_too_large_json(req: Request, next: Next) -> Response {
+    let res = next.run(req).await;
+    if res.status() != StatusCode::PAYLOAD_TOO_LARGE {
+        return res;
+    }
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Json(json!({
+            "error": "request body exceeds the maximum allowed size",
+            "code": "payload_too_large",
+        })),
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1931,6 +1952,24 @@ mod tests {
         assert_eq!(res.header("x-content-type-options"), "nosniff");
         assert_eq!(res.header("referrer-policy"), "no-referrer");
         assert_eq!(res.header("cache-control"), "no-store");
+    }
+
+    /// An oversized body is rejected by `RequestBodyLimitLayer` before routing,
+    /// so it must still come back in the JSON error envelope.
+    #[tokio::test]
+    async fn oversized_body_returns_json_envelope() {
+        let state = header_test_state("testnet").await;
+        let server = TestServer::new(router(state));
+
+        let res = server
+            .post("/v1/webhooks/test")
+            .content_type("application/json")
+            .bytes(vec![b' '; MAX_BODY_BYTES + 1].into())
+            .await;
+        res.assert_status(StatusCode::PAYLOAD_TOO_LARGE);
+        let body: Value = res.json();
+        assert_eq!(body["code"], "payload_too_large");
+        assert!(body["error"].is_string());
     }
 
     #[tokio::test]
