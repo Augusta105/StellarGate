@@ -401,6 +401,29 @@ XLM free to cover one per asset.
 > is a different asset entirely, and a trustline to it will not make payments in
 > the configured one succeed.
 
+### Rotating the gateway account
+
+Each payment intent stores its `destination_address` when it is created. The
+poller and the payment stream only watch the account in `STELLAR_GATEWAY_PUBLIC`,
+so an intent still open against the **old** account can never be matched once
+you switch. Payers who pay it are not credited, and the intent expires.
+
+Rotation procedure:
+
+1. Before changing the variable, check for open intents on the old account.
+   StellarGate logs this at boot as a `WARN` when open `pending`/`underpaid`
+   intents point at a different destination than `STELLAR_GATEWAY_PUBLIC`.
+2. Prefer to wait: stop creating new intents for the merchant, then let open
+   intents reach their TTL and expire, or let payers finish.
+3. Keep the old account watched until those intents are gone. Nothing in
+   StellarGate watches two accounts at once, so either run the old account on a
+   second instance with the old `STELLAR_GATEWAY_PUBLIC` until its intents expire,
+   or reconcile any payments that land on the old account by hand.
+4. Only then set the new `STELLAR_GATEWAY_PUBLIC`, redeploy, and re-check the
+   trustlines for the new account (see [Trustlines](#trustlines)).
+
+The startup check is advisory: it does not stop the gateway from booting.
+
 ### Settlement
 
 | Variable | Description | Default |
@@ -547,11 +570,13 @@ until it finished; a backlog drains over several cycles instead.
 | Variable | Description | Default |
 |---|---|---|
 | `ADMIN_PROVISIONING_SECRET` | Required via `X-Admin-Secret` to call `POST /merchants`. Unset disables provisioning entirely (always `401`). | _(unset — disabled)_ |
+| `ADMIN_TOKENS` | Per-operator admin credentials as `name:<sha256-hex>[,…]`. An operator sends their token via `X-Admin-Secret`, and audit logs record their `name` as `actor`. Store `printf %s "$TOKEN" \| sha256sum`, not the token. Remove an entry and restart to revoke that operator. Can be used alongside `ADMIN_PROVISIONING_SECRET`, which is audited as `admin`. | _(unset — none)_ |
 | `METRICS_TOKEN` | Required via `Authorization: Bearer <token>` to call `GET /metrics`. Unset disables scraping entirely (always `401`) — the endpoint exposes auth outcome counters and webhook delivery volume, so it must not be reachable anonymously by default (issue #250). | _(unset — disabled)_ |
 | `CORS_ALLOWED_ORIGINS` | Comma-separated origins, each in the browser `Origin` form `scheme://host[:port]` (e.g. `https://app.example.com`). A single trailing `/` is accepted. Paths, query strings, fragments, credentials, scheme-less hosts and `*` abort boot, naming the bad entry (issue #970). **Required** on `public`; omitting on testnet falls back to permissive with a warning. | _(unset)_ |
 | `RATE_LIMIT_REQUESTS_PER_SEC` | Base per-IP limit. Write routes get this rate; read-only routes get 5×. Must be `> 0` — boot fails otherwise; there is no "disabled" value. | `10` |
 | `TRUSTED_PROXY_CIDRS` | Comma-separated CIDR blocks whose `X-Forwarded-For`/`X-Real-IP` headers are honored for rate-limit bucketing and auth-log attribution. Every other peer is attributed by its own address and its headers are ignored — the safe default. | _(unset — headers ignored)_ |
 | `DB_POOL_MAX_CONNECTIONS` | SQLite pool size. WAL allows one writer plus many readers. | `10` |
+| `MAX_ACTIVE_API_KEYS_PER_MERCHANT` | Maximum active (non-revoked) API keys per merchant. Issuing past this answers `409 too_many_keys` until a key is revoked. | `10` |
 | `DB_BUSY_TIMEOUT_MS` | Lock-acquisition wait before erroring. Must be `> 0` under concurrent load. | `5000` |
 
 ---
@@ -904,7 +929,10 @@ history instead of paging through it to find them.
 Revoke a key. Effective immediately — the next request using it gets `401`.
 Admin only.
 
-**`200 OK`** — `{ "key_id": "…", "revoked": true }`
+**`200 OK`** — `{ "key_id": "…", "revoked": true, "revoked_at": "…" }`
+
+Revoking a key that is already revoked is idempotent: it also returns `200 OK`
+with the original `revoked_at`, so a retry after a network error is safe.
 
 > Refuses with `last_active_key` if it would revoke a merchant's **only** active
 > key. This API has no self-service recovery, so that would turn a routine
@@ -1039,12 +1067,13 @@ browser history, so treat anything on that response as effectively public.
 
 ### `GET /payments`
 
-List the authenticated merchant's payments, newest first. Supports **cursor**
+List the authenticated merchant's payments, newest first by default. Supports **cursor**
 (recommended) and **offset** (legacy) pagination.
 
 | Param | Description | Default |
 |---|---|---|
 | `status` | Filter by `pending`, `completed`, `underpaid`, or `expired` | all |
+| `order` | `desc` (newest first) or `asc` (oldest first, e.g. for walking forward from a checkpoint). Any other value: `400 invalid_order`. | `desc` |
 | `limit` | Page size, 1–100. Outside that range: `400 invalid_limit`. | `20` |
 | `cursor` | Keyset cursor from a previous `next_cursor`. Mutually exclusive with `offset`. | — |
 | `offset` | Rows to skip (legacy; prefer `cursor`). Capped at `10000` — above that, `400 invalid_offset`. Mutually exclusive with `cursor`. | `0` |
@@ -1379,6 +1408,8 @@ Every on-chain payment matched by memo, destination, and asset resolves as follo
 
 - Only a **single** top-up is tracked per underpaid intent. If more is needed, the payer should send the full remaining `delta` in one transaction.
 - Once an intent is `completed`, further payments to the same address and memo fire a `payment.unexpected` webhook so the merchant can refund them, but the intent's `completed` status is not changed.
+- **Soroban / Stellar Asset Contract transfers are not detected (#1182).** Since Protocol 20, a payment can also be an `invoke_host_function` operation calling the SAC `transfer` function (the only way smart wallets with passkey or contract accounts can pay). Horizon reports these as `invoke_host_function` with `asset_balance_changes`, not as `payment`. The poller and stream only settle `payment`, `path_payment_strict_send` and `path_payment_strict_receive` operations, so a SAC transfer to the gateway never settles an intent and never fires `payment.unexpected`. Such a payment must be re-sent as a classic `payment` to settle. Reading `asset_balance_changes` is not implemented because a SAC transfer carries no memo argument of its own, so matching it would rely on the transaction memo alone, which smart-wallet transactions often omit. This needs a decision on memo handling before it is built.
+- **Claimable balances are not settled (#1181).** Some wallets and exchanges pay by `create_claimable_balance` with the gateway as claimant, not by `payment`. These never settle an intent and fire no webhook, because a claimable balance carries no memo and cannot be matched to one. Instead, the gateway counts unclaimed claimable balances naming it as claimant on each trustline check and exposes the count as `stellargate_horizon_unclaimed_claimable_balances`, with a warning in the logs. Alert on that gauge. Each such balance must be claimed or refunded by the operator; the gateway does not claim them.
 
 ---
 
@@ -1395,6 +1426,10 @@ When a payment reaches a terminal state, StellarGate POSTs a signed JSON event t
 | `payment.underpaid` | Payment received but short (`delta` = shortfall, `full` detail only) |
 | `payment.expired` | TTL elapsed with no payment |
 | `payment.unexpected` | Payment received after intent is already `completed` or `expired` (`delta` = the unexpected amount the merchant must refund) |
+
+Receivers should also accept unrecognized event names and safely ignore them
+after verifying the signature. This lets integrations tolerate future event
+types without treating a valid delivery as malformed.
 
 ### Payload detail
 
@@ -1513,6 +1548,23 @@ def verify(raw_body: bytes, headers, secret: str, tolerance: int = 300) -> bool:
     return hmac.compare_digest(expected, headers.get("X-StellarGate-Signature", ""))
 ```
 
+### Runnable receiver examples
+
+The examples use only each language's standard library, listen on
+`127.0.0.1:8080`, verify the exact raw request body before parsing JSON, and
+read the signing key from `WEBHOOK_SECRET`. Run one from the repository root:
+
+```sh
+WEBHOOK_SECRET='your-webhook-secret' node examples/webhook-receivers/node.mjs
+WEBHOOK_SECRET='your-webhook-secret' python3 examples/webhook-receivers/python.py
+WEBHOOK_SECRET='your-webhook-secret' go run examples/webhook-receivers/go.go
+```
+
+Configure the payment's webhook URL to a publicly reachable HTTPS endpoint
+that forwards to the receiver. Each sample logs the authenticated event and
+payment ID; replace that handler with idempotent application logic before
+using it to fulfill orders.
+
 ### Delivery Guarantees
 
 Delivery is **at-least-once**. A receiver may see the same event more than once — after an inline retry, a redrive, or a manual redelivery — so handlers must be idempotent. Key on `payment_id` plus `event`.
@@ -1575,6 +1627,7 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 | `stellargate_horizon_stream_reconnects_total` | counter | Times the Horizon SSE listener reconnected after idle or transport failure |
 | `stellargate_horizon_repeated_cursor_4xx_total` | counter | Cursor incidents that reached three consecutive non-rate-limit Horizon 4xx responses |
 | `stellargate_horizon_records_skipped_total` | counter | Horizon payment records the reconciler refused to credit, by `reason` |
+| `stellargate_horizon_unclaimed_claimable_balances` | gauge | Unclaimed claimable balances naming the gateway as claimant (see the claimable-balance limitation in the payment section) |
 | `stellargate_payment_settlement_latency_seconds` | histogram | Time from payment creation to a settlement outcome |
 | `stellargate_db_pool_connections` | gauge | SQLite connection pool size, labelled by `state` (`idle`, `in_use`) |
 | `stellargate_db_pool_max_connections` | gauge | Configured maximum pool size |
@@ -1621,7 +1674,7 @@ select on the `audit` field.
 |---|---|
 | `audit` | Always `true`. The marker field to select on. |
 | `action` | What happened, as `resource.verb` — see the table below. |
-| `actor` | `"merchant"` (acting via their API key) or `"admin"` (acting via `X-Admin-Secret`). |
+| `actor` | `"merchant"` (acting via their API key), the operator's `ADMIN_TOKENS` name (acting via `X-Admin-Secret`), or `"admin"` for the shared `ADMIN_PROVISIONING_SECRET`. |
 | `merchant_id` | The merchant that owns the credential used, or (for `merchant.provision`) the merchant just created. |
 | `source_ip` | The same attributed client IP used for rate limiting and auth logs — see "Client IP attribution" above. |
 | `request_id` | The request's `X-Request-Id`, so an audit event can be correlated with the access log line and response header for the same request. |

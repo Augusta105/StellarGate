@@ -95,6 +95,14 @@ impl AcceptedAsset {
     }
 }
 
+/// One named operator credential from `ADMIN_TOKENS`. Only the SHA-256 digest
+/// of the token is kept, so the configuration never holds a usable secret.
+#[derive(Clone)]
+pub struct AdminToken {
+    pub name: String,
+    pub sha256: [u8; 32],
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub port: u16,
@@ -109,6 +117,10 @@ pub struct Config {
     /// Assets the gateway will accept, validated on POST /payments and in verify().
     /// Configure via ACCEPTED_ASSETS=XLM,USDC:GISSUER (comma-separated).
     pub accepted_assets: Vec<AcceptedAsset>,
+    /// Fixed fiat rates for `POST /payments` requests that price an intent in a
+    /// fiat currency (`price`) instead of an on-chain `amount`. Configure via
+    /// `FIAT_RATES`; empty means no fiat pricing is available.
+    pub fiat_rates: Vec<FiatRate>,
     pub webhook_secret: String,
     pub webhook_retry_attempts: u32,
     /// Base delay between inline retry attempts, in milliseconds. This is the
@@ -199,6 +211,9 @@ pub struct Config {
     /// WAL mode allows one writer + many readers, so keeping this modest avoids
     /// contention. Defaults to 10.
     pub db_pool_max_connections: u32,
+    /// Maximum number of active (non-revoked) API keys per merchant. Issuing a
+    /// key beyond this answers `409 too_many_keys`. Defaults to 10.
+    pub max_active_api_keys_per_merchant: u32,
     /// How long (ms) SQLite waits for a lock before returning SQLITE_BUSY.
     /// Must be > 0 to avoid immediate lock errors under concurrent writes.
     pub db_busy_timeout_ms: u64,
@@ -215,6 +230,11 @@ pub struct Config {
     /// `POST /merchants`. Empty disables provisioning entirely — the endpoint
     /// rejects every request rather than falling back to an open default.
     pub admin_provisioning_secret: String,
+    /// Named per-operator admin credentials from `ADMIN_TOKENS`. A request whose
+    /// `X-Admin-Secret` matches one of these digests is attributed to that
+    /// operator's name in audit logs. Removing an entry revokes that operator
+    /// (takes effect on restart).
+    pub admin_tokens: Vec<AdminToken>,
     /// Shared bearer token required (via `Authorization: Bearer <token>`) to
     /// call `GET /metrics`. Empty disables scraping entirely — the endpoint
     /// rejects every request rather than exposing webhook/auth counters to
@@ -325,6 +345,8 @@ impl Config {
 
         let admin_provisioning_secret =
             Self::validate_admin_secret(std::env::var("ADMIN_PROVISIONING_SECRET"))?;
+        let admin_tokens =
+            Self::parse_admin_tokens(&std::env::var("ADMIN_TOKENS").unwrap_or_default())?;
         let metrics_token = Self::validate_metrics_token(std::env::var("METRICS_TOKEN"))?;
 
         let poll_interval_secs: u64 = parse_env("POLL_INTERVAL_SECS", 10)?;
@@ -337,6 +359,7 @@ impl Config {
                 AcceptedAsset::parse_list(&raw)
             }
         };
+        let fiat_rates = FiatRate::parse_list(&std::env::var("FIAT_RATES").unwrap_or_default())?;
         tracing::info!(
             network = %network,
             accepted_assets = %accepted_assets
@@ -361,6 +384,7 @@ impl Config {
             horizon_url,
             gateway_public,
             accepted_assets,
+            fiat_rates,
             webhook_secret,
             allowed_webhook_schemes,
             webhook_retry_attempts: parse_env("WEBHOOK_RETRY_ATTEMPTS", 3)?,
@@ -389,6 +413,7 @@ impl Config {
             payment_ttl_secs: parse_env("PAYMENT_TTL_SECS", 3600)?,
             rate_limit_requests_per_sec: parse_env("RATE_LIMIT_REQUESTS_PER_SEC", 10)?,
             db_pool_max_connections: parse_env("DB_POOL_MAX_CONNECTIONS", 10)?,
+            max_active_api_keys_per_merchant: parse_env("MAX_ACTIVE_API_KEYS_PER_MERCHANT", 10)?,
             db_busy_timeout_ms: parse_env("DB_BUSY_TIMEOUT_MS", 5000)?,
             cors_allowed_origins,
             listener_mode: ListenerMode::parse(
@@ -396,6 +421,7 @@ impl Config {
             )?,
             webhook_allow_private_targets,
             admin_provisioning_secret,
+            admin_tokens,
             metrics_token,
             request_timeout_secs: parse_env("REQUEST_TIMEOUT_SECS", 30)?,
             stream_idle_timeout_secs: parse_env("STREAM_IDLE_TIMEOUT_SECS", 30)?,
@@ -781,6 +807,50 @@ impl Config {
         Ok(secret)
     }
 
+    /// Parse `ADMIN_TOKENS` (per-operator admin credentials).
+    ///
+    /// Format: `name:<sha256-hex>[,name:<sha256-hex>...]`. Generate a digest
+    /// with `printf %s "$TOKEN" | sha256sum`. Unset or empty means no named
+    /// operators. Names must be unique and use `[A-Za-z0-9._-]`.
+    fn parse_admin_tokens(raw: &str) -> Result<Vec<AdminToken>> {
+        let mut tokens: Vec<AdminToken> = Vec::new();
+        for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            let (name, digest) = entry.split_once(':').ok_or_else(|| {
+                anyhow::anyhow!("ADMIN_TOKENS entries must have the form `name:<sha256-hex>`")
+            })?;
+            let name = name.trim();
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                return Err(anyhow::anyhow!(
+                    "ADMIN_TOKENS operator names must be non-empty and use only letters, digits, '_', '-' or '.'"
+                ));
+            }
+            let sha256: [u8; 32] = hex::decode(digest.trim())
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "ADMIN_TOKENS entry for operator `{}` must carry a 64-character hex SHA-256 digest",
+                        name
+                    )
+                })?;
+            if tokens.iter().any(|t| t.name == name) {
+                return Err(anyhow::anyhow!(
+                    "ADMIN_TOKENS operator `{}` is listed more than once",
+                    name
+                ));
+            }
+            tokens.push(AdminToken {
+                name: name.to_string(),
+                sha256,
+            });
+        }
+        Ok(tokens)
+    }
+
     /// Validate `METRICS_TOKEN`. Mirrors [`Self::validate_admin_secret`]: an
     /// unset/empty value disables `GET /metrics` entirely (every scrape gets
     /// `401`) rather than falling back to the previously-open default
@@ -891,6 +961,10 @@ impl std::fmt::Debug for Config {
                 &self.rate_limit_requests_per_sec,
             )
             .field("db_pool_max_connections", &self.db_pool_max_connections)
+            .field(
+                "max_active_api_keys_per_merchant",
+                &self.max_active_api_keys_per_merchant,
+            )
             .field("db_busy_timeout_ms", &self.db_busy_timeout_ms)
             .field("cors_allowed_origins", &self.cors_allowed_origins)
             .field("listener_mode", &self.listener_mode)
@@ -899,6 +973,10 @@ impl std::fmt::Debug for Config {
                 &self.webhook_allow_private_targets,
             )
             .field("admin_provisioning_secret", &"***")
+            .field(
+                "admin_tokens",
+                &self.admin_tokens.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            )
             .field("metrics_token", &"***")
             .field("request_timeout_secs", &self.request_timeout_secs)
             .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
@@ -1119,13 +1197,16 @@ mod tests {
             trustline_check_interval_secs: 3600,
             poll_max_pages_per_cycle: 50,
             payment_ttl_secs: 3600,
+            fiat_rates: Vec::new(),
             rate_limit_requests_per_sec: 10,
             db_pool_max_connections: 10,
+            max_active_api_keys_per_merchant: 10,
             db_busy_timeout_ms: 5000,
             cors_allowed_origins: vec![],
             listener_mode: ListenerMode::Stream,
             webhook_allow_private_targets: false,
             admin_provisioning_secret: "admin-super-secret".into(),
+            admin_tokens: Vec::new(),
             metrics_token: "metrics-super-secret".into(),
             request_timeout_secs: 30,
             stream_idle_timeout_secs: 30,
@@ -1604,13 +1685,16 @@ mod tests {
             trustline_check_interval_secs: 3600,
             poll_max_pages_per_cycle: 50,
             payment_ttl_secs: 3600,
+            fiat_rates: Vec::new(),
             rate_limit_requests_per_sec: 10,
             db_pool_max_connections: 10,
+            max_active_api_keys_per_merchant: 10,
             db_busy_timeout_ms: 5000,
             cors_allowed_origins: vec![],
             listener_mode: ListenerMode::Stream,
             webhook_allow_private_targets: false,
             admin_provisioning_secret: String::new(),
+            admin_tokens: Vec::new(),
             metrics_token: String::new(),
             request_timeout_secs: 30,
             stream_idle_timeout_secs: 30,
@@ -2478,6 +2562,51 @@ mod tests {
                 );
             },
         );
+    }
+
+    // ── per-operator ADMIN_TOKENS ─────────────────────────────────────────────
+
+    const ALICE_DIGEST: &str =
+        "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b";
+    const BOB_DIGEST: &str = "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b";
+
+    #[test]
+    fn admin_tokens_unset_yields_no_operators() {
+        assert!(Config::parse_admin_tokens("").unwrap().is_empty());
+        assert!(Config::parse_admin_tokens(" , ").unwrap().is_empty());
+    }
+
+    #[test]
+    fn admin_tokens_parses_named_digests() {
+        let raw = format!("alice:{ALICE_DIGEST}, bob:{}", BOB_DIGEST.to_uppercase());
+        let tokens = Config::parse_admin_tokens(&raw).expect("valid ADMIN_TOKENS should parse");
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens[0].name, "alice");
+        assert_eq!(tokens[1].name, "bob");
+        assert_eq!(tokens[1].sha256[0], 0x6b);
+    }
+
+    #[test]
+    fn admin_tokens_rejects_malformed_entries() {
+        for raw in [
+            "alice".to_string(),
+            format!(":{ALICE_DIGEST}"),
+            format!("al ice:{ALICE_DIGEST}"),
+            "alice:not-hex".to_string(),
+            "alice:abcd".to_string(),
+        ] {
+            assert!(
+                Config::parse_admin_tokens(&raw).is_err(),
+                "{raw:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn admin_tokens_rejects_duplicate_operator_names() {
+        let raw = format!("alice:{ALICE_DIGEST},alice:{BOB_DIGEST}");
+        let err = Config::parse_admin_tokens(&raw).unwrap_err().to_string();
+        assert!(err.contains("alice"), "error should name the operator; got: {err}");
     }
 
     // ── issue #250: METRICS_TOKEN validation ───────────────────────────────────

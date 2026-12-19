@@ -130,6 +130,7 @@ pub fn build_payload(payment: &db::Payment, event: &str, delta: Option<&str>) ->
         delta.and_then(|d| crate::money::parse_stroops(d).map(crate::money::stroops_to_string));
 
     let mut payload = json!({
+        "schema_version": 1,
         "event": event,
         "payment_id": payment.id,
         "merchant_id": payment.merchant_id,
@@ -242,6 +243,7 @@ pub async fn dispatch(state: &AppState, payment: &db::Payment, event: &str, delt
             .send()
             .await;
 
+        let mut receiver_retry_after = None;
         match result {
             Ok(resp) if resp.status().is_success() => {
                 info!(payment_id = %payment.id, url = %redact_url(&url), attempt, "webhook delivered");
@@ -259,15 +261,23 @@ pub async fn dispatch(state: &AppState, payment: &db::Payment, event: &str, delt
                 return;
             }
             Ok(resp) => {
+                if resp.status().as_u16() == 429 || resp.status().as_u16() == 503 {
+                    receiver_retry_after = resp
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .map(Duration::from_secs);
+                }
                 warn!(payment_id = %payment.id, status = %resp.status(), attempt, "webhook rejected");
             }
-            Err(e) => {
-                warn!(payment_id = %payment.id, error = %e, attempt, "webhook request failed");
+            Err(_e) => {
+                warn!(payment_id = %payment.id, url = %redact_url(&url), attempt, "webhook request failed");
             }
         }
 
         if attempt < attempts {
-            tokio::time::sleep(retry_delay(attempt, base_delay, max_delay)).await;
+            tokio::time::sleep(receiver_retry_after.unwrap_or_else(|| retry_delay(attempt, base_delay, max_delay))).await;
         }
     }
 
@@ -554,8 +564,8 @@ async fn redrive_one(state: &Arc<AppState>, delivery: db::WebhookDelivery) {
                 "pending"
             }
         }
-        Err(e) => {
-            warn!(delivery_id = %delivery.id, error = %e, %attempt, "redrive attempt failed");
+        Err(_e) => {
+            warn!(delivery_id = %delivery.id, url = %redact_url(&delivery.url), %attempt, "redrive attempt failed");
             if attempt >= state.config.webhook_redrive_max_attempts as i64 {
                 state.webhook_metrics.record_failed();
                 state
@@ -820,6 +830,10 @@ mod tests {
             created_at: "2026-01-01T00:00:00".into(),
             updated_at: "2026-01-01T00:00:01".into(),
             expires_at: "2026-01-01T01:00:00".into(),
+            price_currency: None,
+            price_amount: None,
+            quote_rate: None,
+            quoted_at: None,
         };
 
         for event in &[
@@ -867,6 +881,10 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:01:00Z".into(),
             expires_at: "2026-01-01T01:00:00Z".into(),
+            price_currency: None,
+            price_amount: None,
+            quote_rate: None,
+            quoted_at: None,
         };
 
         let payload = build_payload(&payment, "payment.completed", None);

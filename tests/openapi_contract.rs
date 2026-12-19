@@ -66,8 +66,10 @@ fn make_config() -> Config {
         trustline_check_interval_secs: 3600,
         poll_max_pages_per_cycle: 50,
         payment_ttl_secs: 3600,
+        fiat_rates: Vec::new(),
         rate_limit_requests_per_sec: 1000,
         db_pool_max_connections: 10,
+        max_active_api_keys_per_merchant: 10,
         db_busy_timeout_ms: 5000,
         cors_allowed_origins: vec![],
         listener_mode: ListenerMode::Poll,
@@ -149,6 +151,11 @@ fn contract() -> Vec<DocOp> {
             method: Method::POST,
             v1: "/v1/payments/contract-probe/webhooks/contract-delivery/redeliver",
             legacy: "/payments/contract-probe/webhooks/contract-delivery/redeliver",
+        },
+        DocOp {
+            method: Method::GET,
+            v1: "/v1/network",
+            legacy: "/network",
         },
     ]
 }
@@ -306,12 +313,15 @@ async fn openapi_documents_exactly_the_intended_paths() {
         "/v1/merchants/{id}/keys/{key_id}",
         "/v1/payments",
         "/v1/payments/{id}",
+        "/v1/payments/{id}/transactions",
         "/v1/payments/{id}/webhooks",
         "/v1/payments/{id}/webhooks/{delivery_id}/redeliver",
+        "/v1/network",
         // Deprecated unprefixed twins.
         "/network",
         "/payments",
         "/payments/{id}",
+        "/payments/{id}/transactions",
         "/payments/{id}/webhooks",
         "/payments/{id}/webhooks/{delivery_id}/redeliver",
     ]

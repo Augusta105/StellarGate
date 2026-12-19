@@ -39,6 +39,7 @@ import { createStore, parseHash, serializeHash } from "./state.js";
 import { matchShortcut, moveRow, SHORTCUTS } from "./keys.js";
 import { createPrefsStore, COLUMNS, ALWAYS_VISIBLE } from "./prefs.js";
 import { sortPayments } from "./sort.js";
+import { setTrustedSvg } from "./svg.js";
 
 (function () {
   "use strict";
@@ -108,21 +109,6 @@ import { sortPayments } from "./sort.js";
   /* The one markup sink (#799). With `require-trusted-types-for 'script'` a
      plain string assigned to innerHTML throws, so the vendored QR encoder's
      output goes through a named policy. API fields never reach this path. */
-  var qrPolicy = null;
-  function setTrustedSvg(node, markup) {
-    if (!node) return;
-    clear(node);
-    if (!markup) return;
-    if (window.trustedTypes && !qrPolicy) {
-      qrPolicy = window.trustedTypes.createPolicy("stellargate-qr", {
-        createHTML: function (s) {
-          return s;
-        },
-      });
-    }
-    node.innerHTML = qrPolicy ? qrPolicy.createHTML(markup) : markup;
-  }
-
   function clear(node) {
     if (!node) return;
     while (node.firstChild) node.removeChild(node.firstChild);
@@ -1238,7 +1224,7 @@ import { sortPayments } from "./sort.js";
   function renderRows() {
     var tbody = $("rows");
     updatePaymentsCaption();
-    var visible = sortedVisiblePayments();
+  var visible = store.sortedPayments();
     var active = store.get().activeRow;
     clear(tbody);
     visible.forEach(function (p, index) {
@@ -1724,7 +1710,7 @@ import { sortPayments } from "./sort.js";
   /** Move the drawer to the previous/next payment in the loaded, filtered list. */
   function stepDetail(delta) {
     var id = store.get().selectedPaymentId;
-    var rows = sortedVisiblePayments();
+    var rows = store.sortedPayments();
     var i = rows.findIndex(function (r) {
       return r.id === id;
     });
@@ -1735,7 +1721,7 @@ import { sortPayments } from "./sort.js";
 
   function updateDrawerNav() {
     var id = store.get().selectedPaymentId;
-    var rows = sortedVisiblePayments();
+    var rows = store.sortedPayments();
     var i = rows.findIndex(function (r) {
       return r.id === id;
     });
@@ -2334,9 +2320,9 @@ import { sortPayments } from "./sort.js";
     if (!select) return;
     fetch("/v1/assets", { headers: { Accept: "application/json" } })
       .then(function (res) { if (!res.ok) throw new Error("asset list unavailable"); return res.json(); })
-      .then(function (assets) {
+      .then(function (body) {
         clear(select);
-        (assets || []).forEach(function (asset) {
+        ((body && body.assets) || []).forEach(function (asset) {
           var option = document.createElement("option");
           option.value = asset.code;
           option.textContent = asset.issuer ? asset.code + " (" + asset.issuer.slice(0, 6) + "…)" : asset.code + " (native)";
@@ -2417,7 +2403,7 @@ import { sortPayments } from "./sort.js";
 
   /** Show the testnet badge when the gateway isn't on the public network (#812). */
   function loadNetworkBadge() {
-    fetch("/network")
+    fetch("/v1/network")
       .then(function (res) {
         return res.json();
       })

@@ -100,6 +100,7 @@ async fn main() -> Result<()> {
     )
     .await?;
     db::migrate(&pool).await?;
+    db::enforce_status_checks(&pool).await?;
     /* One-off, best-effort reconstruction of `payments.asset_issuer` for rows
     created before the column existed. Needs the accepted-asset allow-list, so
     it runs here rather than inside `migrate`. */
@@ -121,6 +122,7 @@ async fn main() -> Result<()> {
 
     if state.config.gateway_configured() {
         report_trustlines(&state).await;
+        report_stranded_intents(&state).await;
     }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -175,15 +177,15 @@ async fn main() -> Result<()> {
             .unwrap_or(DEFAULT_SHUTDOWN_GRACE_SECS),
     );
 
-    // One overall deadline covers both the HTTP drain and the worker drain, so
-    // the process can never overrun the orchestrator's stop grace period.
-    let deadline = tokio::time::Instant::now() + shutdown_grace;
-
     // Signal the workers at the same time as the HTTP graceful shutdown starts
     // so both drain in parallel rather than sequentially.
+    let (deadline_tx, mut deadline_rx) = tokio::sync::watch::channel(None);
     let shutdown_tx_signal = shutdown_tx.clone();
+    let deadline_tx_signal = deadline_tx.clone();
     let http_shutdown = async move {
         shutdown_signal().await;
+        let deadline = tokio::time::Instant::now() + shutdown_grace;
+        let _ = deadline_tx_signal.send(Some(deadline));
         let _ = shutdown_tx_signal.send(true);
     };
 
@@ -204,25 +206,34 @@ async fn main() -> Result<()> {
         }
     };
 
-    let shutdown = async {
+    let mut shutdown = Box::pin(async {
         if let Err(e) = serve.await {
             warn!(error = %e, "HTTP server error during shutdown");
         }
         drain.await;
-    };
+    });
 
-    if tokio::time::timeout_at(deadline, shutdown).await.is_err() {
-        let running: Vec<String> = health
-            .snapshots()
-            .into_iter()
-            .filter(|task| task.running)
-            .map(|task| task.name)
-            .collect();
-        warn!(
-            timeout_secs = shutdown_grace.as_secs(),
-            ?running,
-            "shutdown deadline reached; forcing exit with tasks still running"
-        );
+    tokio::select! {
+        _ = &mut shutdown => {}
+        changed = deadline_rx.changed() => {
+            if changed.is_ok() {
+                if let Some(deadline) = *deadline_rx.borrow() {
+                    if tokio::time::timeout_at(deadline, &mut shutdown).await.is_err() {
+                        let running: Vec<String> = health
+                            .snapshots()
+                            .into_iter()
+                            .filter(|task| task.running)
+                            .map(|task| task.name)
+                            .collect();
+                        warn!(
+                            timeout_secs = shutdown_grace.as_secs(),
+                            ?running,
+                            "shutdown deadline reached; forcing exit with tasks still running"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     info!("shutdown complete");
@@ -295,6 +306,25 @@ fn http_client(timeout: Duration) -> Result<reqwest::Client> {
 async fn report_trustlines(state: &Arc<AppState>) {
     if let Err(e) = horizon::check_trustlines(state).await {
         warn!(error = %e, "could not verify gateway trustlines at startup");
+    }
+}
+
+/// Advisory only: open intents created against a previous gateway account are
+/// never watched by the poller or stream, so their payments silently strand.
+/// Warn loudly so the operator can finish or expire them (see README, "Rotating
+/// the gateway account").
+async fn report_stranded_intents(state: &Arc<AppState>) {
+    match db::count_open_intents_not_at(&state.pool, &state.config.gateway_public).await {
+        Ok(0) => {}
+        Ok(count) => warn!(
+            count,
+            gateway = %state.config.gateway_public,
+            "open payment intents point at a different destination than STELLAR_GATEWAY_PUBLIC; \
+             they will never be detected and will expire unpaid. If the gateway account was \
+             rotated, keep the old account watched until these intents expire (README, \
+             \"Rotating the gateway account\")"
+        ),
+        Err(e) => warn!(error = %e, "could not check open intents against the gateway account"),
     }
 }
 

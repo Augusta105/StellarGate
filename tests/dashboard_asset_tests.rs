@@ -59,8 +59,10 @@ fn make_config() -> Config {
         trustline_check_interval_secs: 3600,
         poll_max_pages_per_cycle: 50,
         payment_ttl_secs: 3600,
+        fiat_rates: Vec::new(),
         rate_limit_requests_per_sec: 1000,
         db_pool_max_connections: 10,
+        max_active_api_keys_per_merchant: 10,
         db_busy_timeout_ms: 5000,
         cors_allowed_origins: vec![],
         listener_mode: ListenerMode::Poll,
@@ -1040,6 +1042,7 @@ const EXPECTED_CSP: &str = "default-src 'none'; \
      script-src 'self'; \
      style-src 'self'; \
      img-src 'self'; \
+     manifest-src 'self'; \
      connect-src 'self'; \
      form-action 'none'; \
      frame-ancestors 'none'; \

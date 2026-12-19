@@ -48,15 +48,20 @@ fn make_config(webhook_secret: &str, retry_attempts: u32) -> Config {
         trustline_check_interval_secs: 3600,
         poll_max_pages_per_cycle: 50,
         payment_ttl_secs: 3600,
+        fiat_rates: Vec::new(),
         cors_allowed_origins: vec![],
         listener_mode: ListenerMode::Poll,
         // These tests dispatch to a wiremock server on 127.0.0.1, which the
         // SSRF guard would otherwise block.
         webhook_allow_private_targets: true,
-        rate_limit_requests_per_sec: 1000,
+        // Use the ordinary small request bucket; webhook delivery tests do not
+        // depend on relaxed API rate limits.
+        rate_limit_requests_per_sec: 1,
         db_pool_max_connections: 10,
+        max_active_api_keys_per_merchant: 10,
         db_busy_timeout_ms: 5000,
         admin_provisioning_secret: String::new(),
+        admin_tokens: Vec::new(),
         metrics_token: String::new(),
         request_timeout_secs: 30,
         stream_idle_timeout_secs: 30,
@@ -157,6 +162,23 @@ async fn dispatch_delivers_successfully_with_valid_signature() {
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0].status, "delivered");
     assert_eq!(deliveries[0].attempts, 1);
+}
+
+#[tokio::test]
+async fn dispatch_rejects_disallowed_webhook_url_scheme() {
+    let mut cfg = make_config("test-secret", 1);
+    cfg.webhook_allow_private_targets = false;
+    let state = setup_state(cfg).await;
+    let payment = create_test_payment(&state, "file:///tmp/should-not-send").await;
+
+    webhook::dispatch(&state, &payment, "payment.completed", None).await;
+
+    let deliveries = db::list_webhook_deliveries(&state.pool, &payment.id)
+        .await
+        .expect("delivery row should be persisted");
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].status, "failed");
+    assert_eq!(deliveries[0].attempts, 0);
 }
 
 #[tokio::test]

@@ -43,15 +43,18 @@ fn make_config() -> Config {
         trustline_check_interval_secs: 3600,
         poll_max_pages_per_cycle: 50,
         payment_ttl_secs: 3600,
+        fiat_rates: Vec::new(),
         /* High enough that these tests never trip the limiter; dedicated
         rate-limit coverage lives in tests/rate_limit_tests.rs. */
         rate_limit_requests_per_sec: 1000,
         db_pool_max_connections: 10,
+        max_active_api_keys_per_merchant: 10,
         db_busy_timeout_ms: 5000,
         cors_allowed_origins: vec![],
         listener_mode: ListenerMode::Poll,
         webhook_allow_private_targets: false,
         admin_provisioning_secret: TEST_ADMIN_SECRET.into(),
+        admin_tokens: Vec::new(),
         metrics_token: TEST_METRICS_TOKEN.into(),
         request_timeout_secs: 30,
         stream_idle_timeout_secs: 30,
@@ -1681,6 +1684,58 @@ async fn test_api_keys_are_high_entropy_prefixed_tokens() {
     // Two keys must never collide.
     let second = provision_merchant(&server).await;
     assert_ne!(key, second);
+}
+
+/// Issuing past `max_active_api_keys_per_merchant` answers `409 too_many_keys`,
+/// and revoking a key frees a slot again.
+#[tokio::test]
+async fn test_issue_key_rejected_past_active_key_cap() {
+    let server = test_server().await;
+    let res = server
+        .post("/merchants")
+        .add_header("X-Admin-Secret", TEST_ADMIN_SECRET)
+        .await;
+    res.assert_status(StatusCode::CREATED);
+    let merchant_id = res.json::<Value>()["merchant_id"].as_str().unwrap().to_string();
+
+    // The provisioned key counts as one, so 9 more fill the cap of 10.
+    for _ in 0..9 {
+        server
+            .post(&format!("/merchants/{merchant_id}/keys"))
+            .add_header("X-Admin-Secret", TEST_ADMIN_SECRET)
+            .await
+            .assert_status(StatusCode::CREATED);
+    }
+
+    let res = server
+        .post(&format!("/merchants/{merchant_id}/keys"))
+        .add_header("X-Admin-Secret", TEST_ADMIN_SECRET)
+        .await;
+    res.assert_status(StatusCode::CONFLICT);
+    assert_eq!(res.json::<Value>()["code"], "too_many_keys");
+
+    // Revoking one active key makes room for a new one.
+    let key_id = server
+        .get(&format!("/merchants/{merchant_id}/keys"))
+        .add_header("X-Admin-Secret", TEST_ADMIN_SECRET)
+        .await
+        .json::<Value>()["keys"]
+        .as_array()
+        .unwrap()[0]["key_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    server
+        .delete(&format!("/merchants/{merchant_id}/keys/{key_id}"))
+        .add_header("X-Admin-Secret", TEST_ADMIN_SECRET)
+        .await
+        .assert_status_ok();
+
+    server
+        .post(&format!("/merchants/{merchant_id}/keys"))
+        .add_header("X-Admin-Secret", TEST_ADMIN_SECRET)
+        .await
+        .assert_status(StatusCode::CREATED);
 }
 
 /// Rotation is issue-then-revoke: both keys work in the overlap window, so a
