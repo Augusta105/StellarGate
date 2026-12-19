@@ -1013,7 +1013,11 @@ import { sortPayments } from "./sort.js";
       .then(function (body) {
         var summary = $("summary");
         clear(summary);
-        (body.summary || []).forEach(function (row) {
+        /* The API returns { status: count } with every status present. */
+        var rows = Object.keys(body.summary || {}).map(function (status) {
+          return [status, body.summary[status]];
+        });
+        rows.forEach(function (row) {
           var card = el("div", "summary-card");
           card.appendChild(el("span", "muted small", row[0]));
           card.appendChild(el("strong", null, row[1]));
@@ -1021,7 +1025,7 @@ import { sortPayments } from "./sort.js";
         });
 
         /* #792: stacked status breakdown bar. */
-        renderStatusBreakdownBar(body.summary || []);
+        renderStatusBreakdownBar(rows);
       })
       .catch(function (err) {
         clear($("summary"));

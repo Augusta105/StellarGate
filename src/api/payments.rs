@@ -589,7 +589,13 @@ pub async fn summary(
     State(state): State<Arc<AppState>>,
     Extension(AuthenticatedMerchant(merchant_id)): Extension<AuthenticatedMerchant>,
 ) -> Result<Json<Value>, AppError> {
-    let summary = db::payments_summary(&state.pool, &merchant_id).await?;
+    let counts = db::payments_summary(&state.pool, &merchant_id).await?;
+    // Every valid status is present, with 0 when the merchant has none.
+    let mut summary: serde_json::Map<String, Value> =
+        VALID_STATUSES.iter().map(|s| (s.to_string(), json!(0))).collect();
+    for (status, count) in counts {
+        summary.insert(status, json!(count));
+    }
     Ok(Json(json!({ "summary": summary })))
 }
 
