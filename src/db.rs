@@ -300,7 +300,9 @@ pub async fn migrate(pool: &Db) -> Result<()> {
     Only the SHA-256 digest is stored; `prefix` keeps the first few characters
     of the raw key so an operator can tell two keys apart in a list without the
     secret being recoverable. `revoked_at` is a tombstone rather than a delete
-    so an audit trail survives revocation. */
+    so an audit trail survives revocation.
+
+    `scope` bounds what the key may do (see [`KeyScope`]). */
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS api_keys (
             id TEXT PRIMARY KEY,
@@ -308,6 +310,7 @@ pub async fn migrate(pool: &Db) -> Result<()> {
             key_hash TEXT NOT NULL UNIQUE,
             prefix TEXT NOT NULL,
             label TEXT,
+            scope TEXT NOT NULL DEFAULT 'write' CHECK (scope IN ('read', 'write')),
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
             last_used_at TEXT,
             revoked_at TEXT
@@ -315,6 +318,23 @@ pub async fn migrate(pool: &Db) -> Result<()> {
     )
     .execute(&mut *tx)
     .await?;
+
+    /* Databases created before key scopes existed need the column added in
+    place. Existing keys become `write`, which is what they could already do,
+    so upgrading does not silently demote any integration. */
+    let has_scope: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('api_keys') WHERE name = 'scope'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if has_scope == 0 {
+        sqlx::query(
+            "ALTER TABLE api_keys ADD COLUMN scope TEXT NOT NULL DEFAULT 'write'
+                CHECK (scope IN ('read', 'write'))",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
 
     /* idx_api_keys_hash duplicates the automatic unique index SQLite creates for
     the UNIQUE constraint on api_keys.key_hash (issue #1002). The constraint
@@ -1812,6 +1832,7 @@ pub struct ApiKeyInfo {
     pub id: String,
     pub prefix: String,
     pub label: Option<String>,
+    pub scope: KeyScope,
     pub created_at: String,
     pub last_used_at: Option<String>,
     pub revoked_at: Option<String>,
@@ -1838,6 +1859,34 @@ pub fn generate_api_key() -> (String, String) {
     (raw, prefix)
 }
 
+/// What an API key is allowed to do.
+///
+/// `Read` keys can call the GET routes only. `Write` keys can also create
+/// payments, acknowledge webhook deliveries and trigger redelivery or test
+/// sends. Keys default to `Write` so existing integrations keep working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyScope {
+    Read,
+    Write,
+}
+
+impl KeyScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeyScope::Read => "read",
+            KeyScope::Write => "write",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "read" => Some(KeyScope::Read),
+            "write" => Some(KeyScope::Write),
+            _ => None,
+        }
+    }
+}
+
 /// Store a new API key for a merchant. Only the digest is persisted.
 pub async fn create_api_key(
     pool: &Db,
@@ -1845,42 +1894,52 @@ pub async fn create_api_key(
     raw_key: &str,
     prefix: &str,
     label: Option<&str>,
+    scope: KeyScope,
 ) -> Result<String> {
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
-        "INSERT INTO api_keys (id, merchant_id, key_hash, prefix, label)
-         VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO api_keys (id, merchant_id, key_hash, prefix, label, scope)
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(merchant_id)
     .bind(hash_api_key(raw_key))
     .bind(prefix)
     .bind(label)
+    .bind(scope.as_str())
     .execute(pool)
     .await?;
     Ok(id)
 }
 
 /// Resolve a raw API key to its merchant, rejecting revoked keys.
+pub async fn find_merchant_by_key(pool: &Db, raw_key: &str) -> Result<Option<String>> {
+    Ok(authenticate_key(pool, raw_key).await?.map(|(merchant_id, _)| merchant_id))
+}
+
+/// Resolve a raw API key to its merchant and scope, rejecting revoked keys.
 ///
 /// Also refreshes `last_used_at`, but at most once a minute per key: this runs
 /// on every authenticated request, and SQLite takes a write lock for each
 /// update, so touching it unconditionally would put a write in the path of
 /// every read. Minute granularity is plenty to spot a key that has gone quiet
 /// or one that is being used when it should not be.
-pub async fn find_merchant_by_key(pool: &Db, raw_key: &str) -> Result<Option<String>> {
+pub async fn authenticate_key(pool: &Db, raw_key: &str) -> Result<Option<(String, KeyScope)>> {
     let hash = hash_api_key(raw_key);
 
-    let row: Option<(String, String)> = sqlx::query_as(
-        "SELECT id, merchant_id FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL",
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT id, merchant_id, scope FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL",
     )
     .bind(&hash)
     .fetch_optional(pool)
     .await?;
 
-    let Some((key_id, merchant_id)) = row else {
+    let Some((key_id, merchant_id, scope)) = row else {
         return Ok(None);
     };
+    // The CHECK constraint guarantees a valid value. Fail closed to `Read` if
+    // that ever stops holding, so an unknown value can never grant writes.
+    let scope = KeyScope::parse(&scope).unwrap_or(KeyScope::Read);
 
     /* The last_used_at write is a best-effort activity marker (at most once a
     minute). If it fails — SQLITE_BUSY under write contention, a momentarily
@@ -1900,24 +1959,25 @@ pub async fn find_merchant_by_key(pool: &Db, raw_key: &str) -> Result<Option<Str
         tracing::warn!(key_id = %key_id, error = %e, "failed to update last_used_at; ignoring");
     }
 
-    Ok(Some(merchant_id))
+    Ok(Some((merchant_id, scope)))
 }
 
 /// Every key issued to a merchant, newest first, including revoked ones so the
 /// history stays visible.
 pub async fn list_api_keys(pool: &Db, merchant_id: &str) -> Result<Vec<ApiKeyInfo>> {
-    /// (id, prefix, label, created_at, last_used_at, revoked_at) as selected below.
+    /// (id, prefix, label, scope, created_at, last_used_at, revoked_at) as selected below.
     type KeyRow = (
         String,
         String,
         Option<String>,
+        String,
         String,
         Option<String>,
         Option<String>,
     );
 
     let rows: Vec<KeyRow> = sqlx::query_as(
-        "SELECT id, prefix, label, created_at, last_used_at, revoked_at
+        "SELECT id, prefix, label, scope, created_at, last_used_at, revoked_at
                FROM api_keys WHERE merchant_id = ? ORDER BY created_at DESC, id DESC",
     )
     .bind(merchant_id)
@@ -1927,10 +1987,12 @@ pub async fn list_api_keys(pool: &Db, merchant_id: &str) -> Result<Vec<ApiKeyInf
     Ok(rows
         .into_iter()
         .map(
-            |(id, prefix, label, created_at, last_used_at, revoked_at)| ApiKeyInfo {
+            |(id, prefix, label, scope, created_at, last_used_at, revoked_at)| ApiKeyInfo {
                 id,
                 prefix,
                 label,
+                // Same fail-closed fallback as `authenticate_key`.
+                scope: KeyScope::parse(&scope).unwrap_or(KeyScope::Read),
                 created_at,
                 last_used_at,
                 revoked_at,
@@ -2152,7 +2214,7 @@ mod tests {
             .await
             .expect("creating merchant m1 should succeed");
         let (raw2, prefix2) = generate_api_key();
-        create_api_key(&pool, "m1", &raw2, &prefix2, None)
+        create_api_key(&pool, "m1", &raw2, &prefix2, None, KeyScope::Write)
             .await
             .expect("creating a second API key for the merchant should succeed");
 

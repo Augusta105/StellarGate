@@ -36,6 +36,7 @@ CREATE TABLE api_keys (
             key_hash TEXT NOT NULL UNIQUE,
             prefix TEXT NOT NULL,
             label TEXT,
+            scope TEXT NOT NULL DEFAULT 'write' CHECK (scope IN ('read', 'write')),
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
             last_used_at TEXT,
             revoked_at TEXT

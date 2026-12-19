@@ -69,6 +69,12 @@ const MAX_BODY_BYTES: usize = 256 * 1024;
 #[derive(Clone)]
 pub struct AuthenticatedMerchant(pub String);
 
+/// The scope of the key that authenticated the request. Inserted by
+/// `auth_middleware` alongside [`AuthenticatedMerchant`]; read by
+/// `require_write_scope`.
+#[derive(Clone, Copy)]
+pub struct AuthenticatedKeyScope(pub db::KeyScope);
+
 /// Maximum number of distinct IP+bucket keys tracked at once.
 /// Once this is reached, moka evicts the least-recently-used entry,
 /// bounding resident memory regardless of key cardinality.
@@ -359,6 +365,7 @@ fn api_v1(
     below — a 405 on a known path stays a 405 rather than becoming a 401. */
     let admin_layer = || middleware::from_fn_with_state(state.clone(), require_admin_secret);
     let auth_layer = || middleware::from_fn_with_state(state.clone(), auth_middleware);
+    let write_scope = || middleware::from_fn(require_write_scope);
     let merchants = axum::Router::new()
         .route("/", post(provision_merchant).route_layer(admin_layer()))
         .route(
@@ -392,10 +399,19 @@ fn api_v1(
         ))
     };
 
+    /* Write routes also carry `require_write_scope`, placed below the auth
+    layer so it sees the key scope. A read-only key on one of these gets 403
+    before the handler runs; GET routes accept any valid key. */
     let payments_authed = axum::Router::new()
-        .route("/", authed(post(payments::create).get(payments::list)))
+        .route(
+            "/",
+            authed(post(payments::create).route_layer(write_scope()).get(payments::list)),
+        )
         .route("/{id}/webhooks", authed(get(payments::list_webhooks)))
-        .route("/{id}/webhooks/{delivery_id}/acknowledge", authed(post(payments::acknowledge_webhook)));
+        .route(
+            "/{id}/webhooks/{delivery_id}/acknowledge",
+            authed(post(payments::acknowledge_webhook).route_layer(write_scope())),
+        );
 
     /* Redelivery gets its own sub-router so `merchant_redeliver_limit_middleware`
     (issue #468) applies only here, not to every authenticated payments route.
@@ -413,6 +429,7 @@ fn api_v1(
                 merchant_redeliver_limit.clone(),
                 merchant_redeliver_limit_middleware,
             ))
+            .route_layer(write_scope())
             .route_layer(auth_layer()),
     );
 
@@ -426,6 +443,7 @@ fn api_v1(
                 merchant_redeliver_limit,
                 merchant_redeliver_limit_middleware,
             ))
+            .route_layer(write_scope())
             .route_layer(auth_layer()),
     );
 
@@ -522,12 +540,13 @@ async fn auth_middleware(
             .into_response();
     };
 
-    match db::find_merchant_by_key(&state.pool, &key).await {
-        Ok(Some(merchant_id)) => {
+    match db::authenticate_key(&state.pool, &key).await {
+        Ok(Some((merchant_id, scope))) => {
             tracing::debug!(%source_ip, %merchant_id, "auth succeeded");
             state.auth_metrics.record_success();
             req.extensions_mut()
                 .insert(AuthenticatedMerchant(merchant_id));
+            req.extensions_mut().insert(AuthenticatedKeyScope(scope));
             next.run(req).await
         }
         Ok(None) => {
@@ -552,6 +571,23 @@ async fn auth_middleware(
             )
                 .into_response()
         }
+    }
+}
+
+/// Rejects a request whose key is not write-scoped with 403. Must run after
+/// `auth_middleware`, which populates [`AuthenticatedKeyScope`]. A missing
+/// extension is treated as read-only, so this fails closed.
+async fn require_write_scope(req: Request, next: Next) -> axum::response::Response {
+    match req.extensions().get::<AuthenticatedKeyScope>() {
+        Some(AuthenticatedKeyScope(db::KeyScope::Write)) => next.run(req).await,
+        _ => (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "this API key is read-only and cannot perform writes",
+                "code": "insufficient_scope"
+            })),
+        )
+            .into_response(),
     }
 }
 
@@ -735,8 +771,8 @@ async fn issue_api_key(
     let bytes = to_bytes(req.into_body(), MAX_BODY_BYTES)
         .await
         .map_err(|_| AppError::bad_request("invalid_request", "invalid request body"))?;
-    let label = if bytes.is_empty() {
-        None
+    let (label, scope) = if bytes.is_empty() {
+        (None, db::KeyScope::Write)
     } else {
         if !content_type.starts_with("application/json") {
             return Err(AppError::unsupported_media_type(
@@ -744,9 +780,16 @@ async fn issue_api_key(
                 "Content-Type must be application/json",
             ));
         }
-        serde_json::from_slice::<IssueKeyRequest>(&bytes)
-            .map_err(|_| AppError::bad_request("invalid_request", "invalid request body"))?
-            .label
+        let body = serde_json::from_slice::<IssueKeyRequest>(&bytes)
+            .map_err(|_| AppError::bad_request("invalid_request", "invalid request body"))?;
+        // Omitted scope means `write`, matching every key issued before scopes existed.
+        let scope = match body.scope.as_deref() {
+            None => db::KeyScope::Write,
+            Some(s) => db::KeyScope::parse(s).ok_or_else(|| {
+                AppError::bad_request("invalid_scope", "scope must be \"read\" or \"write\"")
+            })?,
+        };
+        (body.label, scope)
     };
     if let Some(l) = &label
         && l.len() > 100
@@ -764,6 +807,7 @@ async fn issue_api_key(
         &raw_key,
         &prefix,
         label.as_deref(),
+        scope,
     )
     .await?;
 
@@ -784,6 +828,7 @@ async fn issue_api_key(
             "api_key": raw_key,
             "prefix": prefix,
             "label": label,
+            "scope": scope.as_str(),
         })),
     ))
 }
@@ -811,6 +856,7 @@ async fn list_api_keys(
             "key_id": k.id,
             "prefix": k.prefix,
             "label": k.label,
+            "scope": k.scope.as_str(),
             "created_at": k.created_at,
             "last_used_at": k.last_used_at,
             "revoked_at": k.revoked_at,
@@ -884,6 +930,7 @@ async fn revoke_api_key(
 #[derive(serde::Deserialize)]
 struct IssueKeyRequest {
     label: Option<String>,
+    scope: Option<String>,
 }
 
 async fn dashboard_manifest(headers: HeaderMap) -> impl IntoResponse {
