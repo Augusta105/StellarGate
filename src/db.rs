@@ -1049,8 +1049,9 @@ pub async fn list_payments(
     created_before: Option<&str>,
     limit: i64,
     offset: i64,
+    ascending: bool,
 ) -> Result<(Vec<Payment>, i64)> {
-    let rows = sqlx::query(
+    let sql = if ascending {
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
                 webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
                 price_currency, price_amount, quote_rate, quoted_at
@@ -1059,19 +1060,30 @@ pub async fn list_payments(
            AND (? IS NULL OR status = ?)
            AND (? IS NULL OR created_at >= ?)
            AND (? IS NULL OR created_at <= ?)
-         ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
-    )
-    .bind(merchant_id)
-    .bind(status)
-    .bind(status)
-    .bind(created_after)
-    .bind(created_after)
-    .bind(created_before)
-    .bind(created_before)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(pool)
-    .await?;
+         ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?"
+    } else {
+        "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
+                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                price_currency, price_amount, quote_rate, quoted_at
+         FROM payments
+         WHERE merchant_id = ?
+           AND (? IS NULL OR status = ?)
+           AND (? IS NULL OR created_at >= ?)
+           AND (? IS NULL OR created_at <= ?)
+         ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+    };
+    let rows = sqlx::query(sql)
+        .bind(merchant_id)
+        .bind(status)
+        .bind(status)
+        .bind(created_after)
+        .bind(created_after)
+        .bind(created_before)
+        .bind(created_before)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
 
     let total: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM payments
@@ -1101,9 +1113,23 @@ pub async fn list_payments_keyset(
     created_before: Option<&str>,
     limit: i64,
     cursor: Option<(&str, &str)>,
+    ascending: bool,
 ) -> Result<Vec<Payment>> {
     let (cursor_ts, cursor_id) = cursor.unwrap_or(("9999-12-31T23:59:59Z", ""));
-    let rows = sqlx::query(
+    // Forward (`asc`) pages walk past the cursor with `>`; backward (`desc`)
+    // pages with `<`. The cursor row itself is excluded in both directions.
+    let sql = if ascending {
+        "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
+                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                price_currency, price_amount, quote_rate, quoted_at
+         FROM payments
+         WHERE merchant_id = ?
+           AND (? IS NULL OR status = ?)
+           AND (? IS NULL OR created_at >= ?)
+           AND (? IS NULL OR created_at <= ?)
+           AND (? = '' OR created_at > ? OR (created_at = ? AND id > ?))
+         ORDER BY created_at ASC, id ASC LIMIT ?"
+    } else {
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
                 webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
                 price_currency, price_amount, quote_rate, quoted_at
@@ -1113,22 +1139,23 @@ pub async fn list_payments_keyset(
            AND (? IS NULL OR created_at >= ?)
            AND (? IS NULL OR created_at <= ?)
            AND (? = '' OR created_at < ? OR (created_at = ? AND id < ?))
-         ORDER BY created_at DESC, id DESC LIMIT ?",
-    )
-    .bind(merchant_id)
-    .bind(status)
-    .bind(status)
-    .bind(created_after)
-    .bind(created_after)
-    .bind(created_before)
-    .bind(created_before)
-    .bind(cursor_id)
-    .bind(cursor_ts)
-    .bind(cursor_ts)
-    .bind(cursor_id)
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
+         ORDER BY created_at DESC, id DESC LIMIT ?"
+    };
+    let rows = sqlx::query(sql)
+        .bind(merchant_id)
+        .bind(status)
+        .bind(status)
+        .bind(created_after)
+        .bind(created_after)
+        .bind(created_before)
+        .bind(created_before)
+        .bind(cursor_id)
+        .bind(cursor_ts)
+        .bind(cursor_ts)
+        .bind(cursor_id)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
 
     Ok(rows.iter().map(row_to_payment).collect())
 }

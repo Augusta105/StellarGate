@@ -623,6 +623,7 @@ pub struct ListQuery {
     pub cursor: Option<String>,
     pub created_after: Option<String>,
     pub created_before: Option<String>,
+    pub order: Option<String>,
 }
 
 const DEFAULT_LIMIT: i64 = 20;
@@ -690,6 +691,18 @@ pub async fn list(
 
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
 
+    // `desc` (newest first) is the default; `asc` walks forward from a checkpoint.
+    let ascending = match q.order.as_deref() {
+        None | Some("desc") => false,
+        Some("asc") => true,
+        Some(other) => {
+            return Err(AppError::bad_request(
+                "invalid_order",
+                format!("invalid order '{other}'; valid: asc, desc"),
+            ));
+        }
+    };
+
     if let Some(raw_cursor) = &q.cursor {
         // Keyset (cursor) pagination — stable, O(log n) regardless of page depth.
         let (cursor_ts, cursor_id) = decode_cursor(raw_cursor)
@@ -703,6 +716,7 @@ pub async fn list(
             created_before.as_deref(),
             limit,
             Some((&cursor_ts, &cursor_id)),
+            ascending,
         )
         .await?;
 
@@ -731,6 +745,7 @@ pub async fn list(
             created_before.as_deref(),
             limit,
             offset,
+            ascending,
         )
         .await?;
 

@@ -131,9 +131,10 @@ async fn offset_pagination_returns_each_row_exactly_once_within_one_second() {
     loop {
         // `None` for the status and the two date bounds: this walk is about
         // pagination, not filtering.
-        let (page, _total) = db::list_payments(&pool, "m1", None, None, None, page_size, offset)
-            .await
-            .unwrap();
+        let (page, _total) =
+            db::list_payments(&pool, "m1", None, None, None, page_size, offset, false)
+                .await
+                .unwrap();
         if page.is_empty() {
             break;
         }

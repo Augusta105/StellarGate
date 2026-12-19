@@ -1039,12 +1039,13 @@ browser history, so treat anything on that response as effectively public.
 
 ### `GET /payments`
 
-List the authenticated merchant's payments, newest first. Supports **cursor**
+List the authenticated merchant's payments, newest first by default. Supports **cursor**
 (recommended) and **offset** (legacy) pagination.
 
 | Param | Description | Default |
 |---|---|---|
 | `status` | Filter by `pending`, `completed`, `underpaid`, or `expired` | all |
+| `order` | `desc` (newest first) or `asc` (oldest first, e.g. for walking forward from a checkpoint). Any other value: `400 invalid_order`. | `desc` |
 | `limit` | Page size, 1–100. Outside that range: `400 invalid_limit`. | `20` |
 | `cursor` | Keyset cursor from a previous `next_cursor`. Mutually exclusive with `offset`. | — |
 | `offset` | Rows to skip (legacy; prefer `cursor`). Capped at `10000` — above that, `400 invalid_offset`. Mutually exclusive with `cursor`. | `0` |
