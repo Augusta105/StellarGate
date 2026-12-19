@@ -768,6 +768,14 @@ impl TrustlineMetrics {
             .copied()
     }
 
+    /// `Some(true)` — confirmed present but unauthorized. `Some(false)` —
+    /// not unauthorized. `None` — never confirmed either way.
+    pub fn is_unauthorized(&self, code: &str) -> Option<bool> {
+        lock_or_recover(&self.inner.unauthorized, "trustline_metrics.unauthorized")
+            .get(code)
+            .copied()
+    }
+
     pub fn check_failures(&self) -> u64 {
         self.inner.check_failures.load(Ordering::Relaxed)
     }

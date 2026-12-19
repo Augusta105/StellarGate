@@ -1598,15 +1598,35 @@ async fn network_info(State(state): State<Arc<AppState>>) -> Json<Value> {
 /// Unauthenticated, like `/network`, because it exposes nothing
 /// merchant-specific. Integrators need this to build SEP-7 URIs and populate
 /// checkout forms without hard-coding asset codes (issue #1011).
+///
+/// `receivable` reflects the gateway's trustline for each asset as of the last
+/// trustline check (issue #1191). `reason` says why an asset is not receivable:
+/// `no_trustline`, `unauthorized`, or `unverified` (never confirmed by a check).
 async fn list_assets(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let tm = &state.trustline_metrics;
     let assets: Vec<Value> = state
         .config
         .accepted_assets
         .iter()
         .map(|a| {
+            // Native XLM needs no trustline, so it is always receivable.
+            let (receivable, reason) = if a.issuer.is_none() {
+                (true, None)
+            } else {
+                match tm.is_missing(&a.code) {
+                    Some(false) => (true, None),
+                    Some(true) if tm.is_unauthorized(&a.code) == Some(true) => {
+                        (false, Some("unauthorized"))
+                    }
+                    Some(true) => (false, Some("no_trustline")),
+                    None => (false, Some("unverified")),
+                }
+            };
             json!({
                 "code": a.code,
                 "issuer": a.issuer,
+                "receivable": receivable,
+                "reason": reason,
             })
         })
         .collect();
@@ -2343,6 +2363,48 @@ mod tests {
             arr[1]["issuer"],
             "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"
         );
+    }
+
+    /// `receivable` and `reason` come from the last trustline check (issue #1191).
+    #[tokio::test]
+    async fn assets_endpoint_reports_receivable_from_last_trustline_check() {
+        use crate::config::AcceptedAsset;
+
+        let issuer = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+        let mut cfg = header_test_config("testnet");
+        cfg.accepted_assets = ["XLM", "USDC", "EURC", "BTC", "ETH"]
+            .into_iter()
+            .map(|code| AcceptedAsset {
+                code: code.into(),
+                issuer: (code != "XLM").then(|| issuer.into()),
+            })
+            .collect();
+        let state = header_test_state_with_config(cfg).await;
+        // USDC usable, EURC absent, BTC present but unauthorized; ETH never checked.
+        state.trustline_metrics.record_check_full(
+            ["USDC", "EURC", "BTC"],
+            &["EURC".to_string(), "BTC".to_string()],
+            &["BTC".to_string()],
+            &[],
+        );
+        let server = TestServer::new(router(state));
+
+        let res = server.get("/v1/assets").await;
+        res.assert_status_ok();
+        let body: serde_json::Value = res.json();
+        let arr = body.as_array().expect("/v1/assets must return a JSON array");
+
+        let by_code = |code: &str| arr.iter().find(|a| a["code"] == code).expect("asset listed");
+        assert_eq!(by_code("XLM")["receivable"], true);
+        assert!(by_code("XLM")["reason"].is_null());
+        assert_eq!(by_code("USDC")["receivable"], true);
+        assert!(by_code("USDC")["reason"].is_null());
+        assert_eq!(by_code("EURC")["receivable"], false);
+        assert_eq!(by_code("EURC")["reason"], "no_trustline");
+        assert_eq!(by_code("BTC")["receivable"], false);
+        assert_eq!(by_code("BTC")["reason"], "unauthorized");
+        assert_eq!(by_code("ETH")["receivable"], false);
+        assert_eq!(by_code("ETH")["reason"], "unverified");
     }
 
     // ── Timeout inside CORS (issue #1008) ───────────────────────────────────

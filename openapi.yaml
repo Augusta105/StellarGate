@@ -1487,7 +1487,64 @@ paths:
       description: >-
         Returns the asset codes and issuers this gateway is configured to accept.
         Unauthenticated. Use this to populate checkout forms and build SEP-7 URIs
-        without hard-coding asset codes.
+        without hard-coding asset codes. `receivable` says whether the gateway
+        currently has a usable trustline for the asset, as of the last trustline
+        check; payments in a non-receivable asset will fail on-chain.
+      responses:
+        "200":
+          description: Array of accepted assets
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [code, issuer, receivable, reason]
+                  properties:
+                    code:
+                      type: string
+                      description: Asset code (e.g. XLM, USDC)
+                      example: USDC
+                    issuer:
+                      type: string
+                      nullable: true
+                      description: >-
+                        Stellar account ID of the asset issuer, or null for XLM
+                        (which has no issuer).
+                      example: "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"
+                    receivable:
+                      type: boolean
+                      description: >-
+                        Whether the gateway account currently has a usable
+                        trustline for this asset (always true for XLM).
+                        false when the trustline is absent, unauthorized, or
+                        has not yet been verified.
+                      example: true
+                    reason:
+                      type: string
+                      nullable: true
+                      enum: [no_trustline, unauthorized, unverified, null]
+                      description: >-
+                        Why the asset is not receivable; null when
+                        `receivable` is true. `unverified` means no trustline
+                        check has confirmed the trustline yet.
+                      example: null
+              example:
+                - code: XLM
+                  issuer: null
+                  receivable: true
+                  reason: null
+                - code: USDC
+                  issuer: "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"
+                  receivable: false
+                  reason: no_trustline
+
+  /assets:
+    get:
+      operationId: listAssetsLegacy
+      summary: List accepted assets (deprecated)
+      description: Deprecated alias of `GET /v1/assets`.
+      deprecated: true
       responses:
         "200":
           description: Accepted assets, wrapped in an object so fields can be added later
