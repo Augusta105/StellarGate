@@ -173,7 +173,7 @@ pub async fn migrate(pool: &Db) -> Result<()> {
             url TEXT NOT NULL,
             payload TEXT NOT NULL,
             event_type TEXT,
-            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'failed')),
+            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sending', 'delivered', 'failed')),
             attempts INTEGER NOT NULL DEFAULT 0,
             last_attempt TEXT,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
@@ -563,7 +563,7 @@ pub async fn migrate(pool: &Db) -> Result<()> {
 /// value out of these tables: a row with an unknown status is handled by no
 /// query, so it is never swept, redriven or pruned.
 const PAYMENT_STATUSES: [&str; 4] = ["pending", "completed", "underpaid", "expired"];
-const WEBHOOK_DELIVERY_STATUSES: [&str; 3] = ["pending", "delivered", "failed"];
+const WEBHOOK_DELIVERY_STATUSES: [&str; 4] = ["pending", "sending", "delivered", "failed"];
 
 /// Final DDL for `payments`, used when rebuilding a table created before the
 /// CHECK existed. Matches the fresh-database statement in [`migrate`].
@@ -592,7 +592,7 @@ const WEBHOOK_DELIVERIES_REBUILD_DDL: &str = "CREATE TABLE webhook_deliveries (
             url TEXT NOT NULL,
             payload TEXT NOT NULL,
             event_type TEXT,
-            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'failed')),
+            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sending', 'delivered', 'failed')),
             attempts INTEGER NOT NULL DEFAULT 0,
             last_attempt TEXT,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
@@ -1516,6 +1516,14 @@ pub async fn list_redrivable_deliveries(
     backoff_initial_secs: i64,
     backoff_max_secs: i64,
 ) -> Result<Vec<WebhookDelivery>> {
+    sqlx::query(
+        "UPDATE webhook_deliveries SET status = 'failed', claimed_at = NULL
+         WHERE status = 'sending' AND claimed_at IS NOT NULL
+           AND datetime(claimed_at, '+' || ? || ' seconds') <= datetime('now')",
+    )
+    .bind(grace_secs)
+    .execute(pool)
+    .await?;
     let rows = sqlx::query(
         "SELECT id, payment_id, url, payload, event_type, status, attempts, manual_attempts, last_attempt, acknowledged_at, claimed_at, created_at
          FROM webhook_deliveries

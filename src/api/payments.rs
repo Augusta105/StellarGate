@@ -430,10 +430,10 @@ pub async fn get_by_id(
         Some(_) => {
             tracing::warn!(
                 %source_ip,
-                reason = "invalid_key",
-                "auth denied: API key did not match any merchant"
+                reason = "payment_owned_by_another_merchant",
+                "valid API key denied access to another merchant's payment"
             );
-            state.auth_metrics.record_failure_invalid_key();
+            state.auth_metrics.record_success();
             Err(AppError::not_found("payment_not_found", "payment not found"))
         }
         None => {
@@ -756,6 +756,7 @@ pub async fn list_webhooks(
 
     Ok(Json(json!({
         "payment_id": payment.id,
+        "paymentId": payment.id,
         "deliveries": deliveries.iter().map(delivery_to_json).collect::<Vec<_>>(),
     })))
 }
@@ -794,15 +795,19 @@ fn delivery_to_json(d: &db::WebhookDelivery) -> Value {
     json!({
         "id": d.id,
         "payment_id": d.payment_id,
+        "paymentId": d.payment_id,
         "url": d.url,
         "event": d.event(),
         "status": d.status,
         "attempts": d.attempts,
         "manual_attempts": d.manual_attempts,
+        "manualAttempts": d.manual_attempts,
         "last_attempt": d.last_attempt,
+        "lastAttempt": d.last_attempt,
         "acknowledged_at": d.acknowledged_at,
-        "claimed_at": d.claimed_at,
+        "acknowledgedAt": d.acknowledged_at,
         "created_at": d.created_at,
+        "createdAt": d.created_at,
     })
 }
 

@@ -354,7 +354,8 @@ export function buildSep7Uri(payment, network) {
   }
   if (p.memo) {
     params.push("memo=" + encodeURIComponent(p.memo));
-    params.push("memo_type=MEMO_TEXT");
+    var memoType = String(p.memo_type || p.memoType || "text").toLowerCase();
+    params.push("memo_type=" + (memoType === "id" || memoType === "memo_id" ? "MEMO_ID" : "MEMO_TEXT"));
   }
   if (network && network !== "public") {
     params.push("network_passphrase=" + encodeURIComponent("Test SDF Network ; September 2015"));

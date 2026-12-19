@@ -1396,6 +1396,10 @@ When a payment reaches a terminal state, StellarGate POSTs a signed JSON event t
 | `payment.expired` | TTL elapsed with no payment |
 | `payment.unexpected` | Payment received after intent is already `completed` or `expired` (`delta` = the unexpected amount the merchant must refund) |
 
+Receivers should also accept unrecognized event names and safely ignore them
+after verifying the signature. This lets integrations tolerate future event
+types without treating a valid delivery as malformed.
+
 ### Payload detail
 
 `WEBHOOK_PAYLOAD_DETAIL` controls how much the body carries. HMAC signing
@@ -1512,6 +1516,23 @@ def verify(raw_body: bytes, headers, secret: str, tolerance: int = 300) -> bool:
     ).hexdigest()
     return hmac.compare_digest(expected, headers.get("X-StellarGate-Signature", ""))
 ```
+
+### Runnable receiver examples
+
+The examples use only each language's standard library, listen on
+`127.0.0.1:8080`, verify the exact raw request body before parsing JSON, and
+read the signing key from `WEBHOOK_SECRET`. Run one from the repository root:
+
+```sh
+WEBHOOK_SECRET='your-webhook-secret' node examples/webhook-receivers/node.mjs
+WEBHOOK_SECRET='your-webhook-secret' python3 examples/webhook-receivers/python.py
+WEBHOOK_SECRET='your-webhook-secret' go run examples/webhook-receivers/go.go
+```
+
+Configure the payment's webhook URL to a publicly reachable HTTPS endpoint
+that forwards to the receiver. Each sample logs the authenticated event and
+payment ID; replace that handler with idempotent application logic before
+using it to fulfill orders.
 
 ### Delivery Guarantees
 

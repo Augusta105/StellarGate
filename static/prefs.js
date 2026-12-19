@@ -1,29 +1,35 @@
-import {
-  defaultPrefs,
-  loadPrefs,
-  normalizePrefs,
-  resetToDefaults,
-  savePrefs,
-} from "./state.js";
+export const COLUMNS = ["id", "status", "amount", "asset", "memo", "created", "webhook"];
+export const ALWAYS_VISIBLE = ["id", "status"];
 
-export const COLUMNS = ["status", "amount", "asset", "webhook", "memo", "created", "id"];
-export const ALWAYS_VISIBLE = ["status", "id"];
+const DEFAULTS = {
+  autoRefresh: true,
+  columns: {},
+  idleMinutes: 30,
+  pageSize: 25,
+  refreshIntervalSec: 30,
+  theme: "system",
+  timezone: "local",
+};
 
-export function createPrefsStore(options) {
-  var storage = options && options.local;
-  var value = loadPrefs(storage);
+export function createPrefsStore(options = {}) {
+  const storage = options.local;
+  const key = "stellargate.prefs.v1";
+  let value = { ...DEFAULTS };
+  try {
+    const parsed = JSON.parse(storage?.getItem(key) || "null");
+    if (parsed && typeof parsed === "object") value = { ...value, ...parsed };
+  } catch (_) {}
   return {
-    get: function () { return value; },
-    update: function (patch) {
-      value = normalizePrefs(Object.assign({}, value, patch || {}));
-      savePrefs(value, storage);
-      return value;
+    get: () => ({ ...value, columns: { ...value.columns } }),
+    update: (patch) => {
+      value = { ...value, ...patch };
+      try { storage?.setItem(key, JSON.stringify(value)); } catch (_) {}
+      return { ...value, columns: { ...value.columns } };
     },
-    reset: function () {
-      value = resetToDefaults(storage);
-      return value;
+    reset: () => {
+      value = { ...DEFAULTS, columns: {} };
+      try { storage?.removeItem(key); } catch (_) {}
+      return { ...value };
     },
   };
 }
-
-export { defaultPrefs };
