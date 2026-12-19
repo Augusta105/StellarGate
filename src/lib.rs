@@ -6,6 +6,7 @@ pub mod expiry;
 pub mod horizon;
 pub mod metrics;
 pub mod money;
+pub mod payment_events;
 pub mod retention;
 pub mod ssrf;
 pub mod strkey;

@@ -12,7 +12,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use time::format_description::well_known::Rfc3339;
+use tokio::sync::broadcast;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 /// An error with an HTTP status, a stable machine-readable code, and a human message.
@@ -404,10 +407,10 @@ pub async fn get_by_id(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(q): Query<GetPaymentQuery>,
 ) -> Result<Json<Value>, AppError> {
-    let payment = db::get_payment(&state.pool, &id)
-        .await?
-        .ok_or_else(|| AppError::not_found("payment_not_found", "payment not found"))?;
+    let wait = Duration::from_secs(q.wait.unwrap_or(0).min(MAX_WAIT_SECS));
+    let payment = wait_for_settlement(&state, &id, wait).await?;
 
     let Some(key) = bearer_token(&headers) else {
         return Ok(Json(public_view(&payment)));
@@ -452,6 +455,47 @@ pub async fn get_by_id(
     }
 }
 
+/// Load a payment, or `404`.
+async fn load_payment(state: &AppState, id: &str) -> Result<db::Payment, AppError> {
+    db::get_payment(&state.pool, id)
+        .await?
+        .ok_or_else(|| AppError::not_found("payment_not_found", "payment not found"))
+}
+
+/// Read a payment, holding the request open for up to `wait` while it is still
+/// `pending` (issue #1200). Returns as soon as `settle` or the expiry sweep
+/// reports a change for this id, or when the deadline passes, whichever is
+/// first. Always returns the row as it is in the DB, so the caller's projection
+/// rules apply unchanged.
+async fn wait_for_settlement(
+    state: &AppState,
+    id: &str,
+    wait: Duration,
+) -> Result<db::Payment, AppError> {
+    if wait.is_zero() {
+        return load_payment(state, id).await;
+    }
+    // Subscribe before the first read: a change committed between the read and
+    // the subscribe would otherwise be missed and the request would sleep to
+    // its deadline for nothing.
+    let mut events = payment_events::subscribe();
+    let mut payment = load_payment(state, id).await?;
+    let deadline = Instant::now() + wait;
+    while payment.status == "pending" {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let relevant = match tokio::time::timeout(remaining, events.recv()).await {
+            Ok(Ok(changed)) => changed == id,
+            // Dropped messages may have included ours: re-check the row.
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => true,
+            Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break,
+        };
+        if relevant {
+            payment = load_payment(state, id).await?;
+        }
+    }
+    Ok(payment)
+}
+
 /// Extract a bearer token, if one was supplied at all.
 fn bearer_token(headers: &HeaderMap) -> Option<String> {
     headers
@@ -473,6 +517,16 @@ fn public_view(p: &db::Payment) -> Value {
     })
 }
 
+/// Longest a `GET /v1/payments/{id}?wait=` request may be held open.
+const MAX_WAIT_SECS: u64 = 30;
+
+#[derive(Deserialize)]
+pub struct GetPaymentQuery {
+    /// Seconds to hold the request while the payment is `pending`, capped at
+    /// [`MAX_WAIT_SECS`]. Absent or `0` answers immediately.
+    pub wait: Option<u64>,
+}
+
 #[derive(Deserialize)]
 pub struct ListQuery {
     pub status: Option<String>,
@@ -481,6 +535,7 @@ pub struct ListQuery {
     pub cursor: Option<String>,
     pub created_after: Option<String>,
     pub created_before: Option<String>,
+    pub webhook_status: Option<String>,
 }
 
 const DEFAULT_LIMIT: i64 = 20;
@@ -491,6 +546,9 @@ const MAX_LIMIT: i64 = 100;
 /// (`db::expire_overdue`). Nothing writes any other value, so anything else is
 /// a guaranteed-empty filter and is rejected as invalid.
 const VALID_STATUSES: [&str; 4] = ["pending", "completed", "underpaid", "expired"];
+/// Values of the `webhook_status` field the list response reports (see
+/// `attach_webhook_status`), and therefore the only ones worth filtering on.
+const VALID_WEBHOOK_STATUSES: [&str; 3] = ["delivered", "failing", "none"];
 
 pub async fn list(
     State(state): State<Arc<AppState>>,
@@ -506,6 +564,19 @@ pub async fn list(
                 "invalid status '{}'; valid: {}",
                 s,
                 VALID_STATUSES.join(", ")
+            ),
+        ));
+    }
+
+    if let Some(s) = &q.webhook_status
+        && !VALID_WEBHOOK_STATUSES.contains(&s.as_str())
+    {
+        return Err(AppError::bad_request(
+            "invalid_webhook_status",
+            format!(
+                "invalid webhook_status '{}'; valid: {}",
+                s,
+                VALID_WEBHOOK_STATUSES.join(", ")
             ),
         ));
     }
@@ -559,6 +630,7 @@ pub async fn list(
             q.status.as_deref(),
             created_after.as_deref(),
             created_before.as_deref(),
+            q.webhook_status.as_deref(),
             limit,
             Some((&cursor_ts, &cursor_id)),
         )
@@ -587,6 +659,7 @@ pub async fn list(
             q.status.as_deref(),
             created_after.as_deref(),
             created_before.as_deref(),
+            q.webhook_status.as_deref(),
             limit,
             offset,
         )
@@ -758,6 +831,40 @@ pub async fn list_webhooks(
         "payment_id": payment.id,
         "paymentId": payment.id,
         "deliveries": deliveries.iter().map(delivery_to_json).collect::<Vec<_>>(),
+    })))
+}
+
+/// `GET /v1/payments/{id}/transactions` — every on-chain operation credited to
+/// the payment, so a merchant can reconcile partial payments and see which
+/// transactions to refund.
+pub async fn list_transactions(
+    State(state): State<Arc<AppState>>,
+    Extension(AuthenticatedMerchant(merchant_id)): Extension<AuthenticatedMerchant>,
+    Path(payment_id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    // Same ownership check as `list_webhooks`: another merchant's payment gets
+    // the same 404 as a missing one.
+    let payment = db::get_payment(&state.pool, &payment_id)
+        .await?
+        .filter(|p| p.merchant_id == merchant_id)
+        .ok_or_else(|| {
+            AppError::new(
+                StatusCode::NOT_FOUND,
+                "payment_not_found",
+                "payment not found",
+            )
+        })?;
+
+    let transactions = db::list_processed_transactions(&state.pool, &payment.id).await?;
+
+    Ok(Json(json!({
+        "payment_id": payment.id,
+        "transactions": transactions.iter().map(|t| json!({
+            "tx_hash": t.tx_hash,
+            "operation_index": t.operation_index,
+            "amount": money::stroops_to_string(t.amount_stroops),
+            "recorded_at": t.recorded_at,
+        })).collect::<Vec<_>>(),
     })))
 }
 

@@ -35,6 +35,7 @@ pub async fn sweep_once(state: &Arc<AppState>) -> anyhow::Result<usize> {
         let n = expired.len();
         for payment in &expired {
             info!(payment_id = %payment.id, "payment intent expired");
+            crate::payment_events::publish(&payment.id);
             // Issue #995: if the intent has a non-zero paid_amount, signal that
             // funds need refunding via the `delta` field so receivers don't
             // silently ignore partial funds that need to be returned.
