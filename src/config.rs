@@ -199,6 +199,9 @@ pub struct Config {
     /// WAL mode allows one writer + many readers, so keeping this modest avoids
     /// contention. Defaults to 10.
     pub db_pool_max_connections: u32,
+    /// Maximum number of active (non-revoked) API keys per merchant. Issuing a
+    /// key beyond this answers `409 too_many_keys`. Defaults to 10.
+    pub max_active_api_keys_per_merchant: u32,
     /// How long (ms) SQLite waits for a lock before returning SQLITE_BUSY.
     /// Must be > 0 to avoid immediate lock errors under concurrent writes.
     pub db_busy_timeout_ms: u64,
@@ -389,6 +392,7 @@ impl Config {
             payment_ttl_secs: parse_env("PAYMENT_TTL_SECS", 3600)?,
             rate_limit_requests_per_sec: parse_env("RATE_LIMIT_REQUESTS_PER_SEC", 10)?,
             db_pool_max_connections: parse_env("DB_POOL_MAX_CONNECTIONS", 10)?,
+            max_active_api_keys_per_merchant: parse_env("MAX_ACTIVE_API_KEYS_PER_MERCHANT", 10)?,
             db_busy_timeout_ms: parse_env("DB_BUSY_TIMEOUT_MS", 5000)?,
             cors_allowed_origins,
             listener_mode: ListenerMode::parse(
@@ -891,6 +895,10 @@ impl std::fmt::Debug for Config {
                 &self.rate_limit_requests_per_sec,
             )
             .field("db_pool_max_connections", &self.db_pool_max_connections)
+            .field(
+                "max_active_api_keys_per_merchant",
+                &self.max_active_api_keys_per_merchant,
+            )
             .field("db_busy_timeout_ms", &self.db_busy_timeout_ms)
             .field("cors_allowed_origins", &self.cors_allowed_origins)
             .field("listener_mode", &self.listener_mode)
@@ -1121,6 +1129,7 @@ mod tests {
             payment_ttl_secs: 3600,
             rate_limit_requests_per_sec: 10,
             db_pool_max_connections: 10,
+            max_active_api_keys_per_merchant: 10,
             db_busy_timeout_ms: 5000,
             cors_allowed_origins: vec![],
             listener_mode: ListenerMode::Stream,
@@ -1606,6 +1615,7 @@ mod tests {
             payment_ttl_secs: 3600,
             rate_limit_requests_per_sec: 10,
             db_pool_max_connections: 10,
+            max_active_api_keys_per_merchant: 10,
             db_busy_timeout_ms: 5000,
             cors_allowed_origins: vec![],
             listener_mode: ListenerMode::Stream,

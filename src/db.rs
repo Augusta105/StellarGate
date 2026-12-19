@@ -1903,6 +1903,10 @@ impl KeyScope {
 }
 
 /// Store a new API key for a merchant. Only the digest is persisted.
+///
+/// Returns `Ok(None)` without inserting when the merchant already has
+/// `max_active` active keys. The cap check is part of the INSERT, so SQLite's
+/// serialised write path makes it atomic with the insert.
 pub async fn create_api_key(
     pool: &Db,
     merchant_id: &str,
@@ -1910,11 +1914,14 @@ pub async fn create_api_key(
     prefix: &str,
     label: Option<&str>,
     scope: KeyScope,
-) -> Result<String> {
+    max_active: u32,
+) -> Result<Option<String>> {
     let id = uuid::Uuid::new_v4().to_string();
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO api_keys (id, merchant_id, key_hash, prefix, label, scope)
-         VALUES (?, ?, ?, ?, ?, ?)",
+         SELECT ?, ?, ?, ?, ?, ?
+          WHERE (SELECT COUNT(*) FROM api_keys
+                  WHERE merchant_id = ? AND revoked_at IS NULL) < ?",
     )
     .bind(&id)
     .bind(merchant_id)
@@ -1922,9 +1929,12 @@ pub async fn create_api_key(
     .bind(prefix)
     .bind(label)
     .bind(scope.as_str())
+    .bind(merchant_id)
+    .bind(i64::from(max_active))
     .execute(pool)
-    .await?;
-    Ok(id)
+    .await?
+    .rows_affected();
+    Ok((inserted > 0).then_some(id))
 }
 
 /// Outcome of an idempotent key issuance.
@@ -1935,11 +1945,15 @@ pub enum IssuedKey {
     /// The idempotency key was already used; carries the earlier key's id.
     /// No new secret was minted, so the caller never sees this one.
     Replayed(String),
+    /// The merchant is at its active-key cap; nothing was minted or recorded.
+    LimitReached,
 }
 
 /// Issue a key under `(merchant_id, idempotency_key)`. The mapping row and the
 /// key row are written in one transaction, so a replay can never observe a
 /// mapping to a key that does not exist, and a lost race mints no second key.
+/// If the active-key cap is reached, the transaction is rolled back, so the
+/// idempotency key is not consumed and a retry can succeed once a key is revoked.
 pub async fn create_api_key_idempotent(
     pool: &Db,
     merchant_id: &str,
@@ -1948,6 +1962,7 @@ pub async fn create_api_key_idempotent(
     prefix: &str,
     label: Option<&str>,
     scope: KeyScope,
+    max_active: u32,
 ) -> Result<IssuedKey> {
     let id = uuid::Uuid::new_v4().to_string();
     let mut tx = pool.begin().await?;
@@ -1977,9 +1992,11 @@ pub async fn create_api_key_idempotent(
         return Ok(IssuedKey::Replayed(existing));
     }
 
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO api_keys (id, merchant_id, key_hash, prefix, label, scope)
-         VALUES (?, ?, ?, ?, ?, ?)",
+         SELECT ?, ?, ?, ?, ?, ?
+          WHERE (SELECT COUNT(*) FROM api_keys
+                  WHERE merchant_id = ? AND revoked_at IS NULL) < ?",
     )
     .bind(&id)
     .bind(merchant_id)
@@ -1987,8 +2004,16 @@ pub async fn create_api_key_idempotent(
     .bind(prefix)
     .bind(label)
     .bind(scope.as_str())
+    .bind(merchant_id)
+    .bind(i64::from(max_active))
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected();
+
+    if inserted == 0 {
+        tx.rollback().await?;
+        return Ok(IssuedKey::LimitReached);
+    }
 
     tx.commit().await?;
     Ok(IssuedKey::Created(id))
@@ -2319,9 +2344,10 @@ mod tests {
             .await
             .expect("creating merchant m1 should succeed");
         let (raw2, prefix2) = generate_api_key();
-        create_api_key(&pool, "m1", &raw2, &prefix2, None, KeyScope::Write)
+        create_api_key(&pool, "m1", &raw2, &prefix2, None, KeyScope::Write, 10)
             .await
-            .expect("creating a second API key for the merchant should succeed");
+            .expect("creating a second API key for the merchant should succeed")
+            .expect("the merchant is under the cap, so the key should be inserted");
 
         assert_eq!(
             find_merchant_by_key(&pool, &raw)

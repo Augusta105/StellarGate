@@ -809,6 +809,7 @@ async fn issue_api_key(
     }
 
     let (raw_key, prefix) = db::generate_api_key();
+    let max_active = state.config.max_active_api_keys_per_merchant;
     let issued = match &idempotency_key {
         Some(key) => {
             db::create_api_key_idempotent(
@@ -819,16 +820,35 @@ async fn issue_api_key(
                 &prefix,
                 label.as_deref(),
                 scope,
+                max_active,
             )
             .await?
         }
-        None => db::IssuedKey::Created(
-            db::create_api_key(&state.pool, &merchant_id, &raw_key, &prefix, label.as_deref(), scope)
-                .await?,
-        ),
+        None => match db::create_api_key(
+            &state.pool,
+            &merchant_id,
+            &raw_key,
+            &prefix,
+            label.as_deref(),
+            scope,
+            max_active,
+        )
+        .await?
+        {
+            Some(key_id) => db::IssuedKey::Created(key_id),
+            None => db::IssuedKey::LimitReached,
+        },
     };
 
     let key_id = match issued {
+        db::IssuedKey::LimitReached => {
+            return Err(AppError::conflict(
+                "too_many_keys",
+                format!(
+                    "merchant already has the maximum of {max_active} active API keys; revoke one before issuing another"
+                ),
+            ));
+        }
         db::IssuedKey::Created(key_id) => {
             tracing::info!(
                 audit = true,
@@ -1978,6 +1998,7 @@ mod tests {
             payment_ttl_secs: 3600,
             rate_limit_requests_per_sec: 1000,
             db_pool_max_connections: 5,
+            max_active_api_keys_per_merchant: 10,
             db_busy_timeout_ms: 5000,
             cors_allowed_origins: vec![],
             listener_mode: ListenerMode::Poll,

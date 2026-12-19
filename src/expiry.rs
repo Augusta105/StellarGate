@@ -127,6 +127,7 @@ pub(crate) mod tests {
             payment_ttl_secs: 3600,
             rate_limit_requests_per_sec: 1000,
             db_pool_max_connections: 5,
+            max_active_api_keys_per_merchant: 10,
             db_busy_timeout_ms: 5000,
             cors_allowed_origins: vec![],
             listener_mode: ListenerMode::Poll,
