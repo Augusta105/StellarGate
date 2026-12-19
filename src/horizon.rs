@@ -58,7 +58,7 @@ use crate::{AppState, db, money, webhook};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
@@ -1742,6 +1742,7 @@ pub async fn run_stream_listener(
     let max_backoff = Duration::from_secs(30);
     let mut backoff = base_backoff;
     let mut cursor = stream_starting_cursor(&state).await;
+    let mut checkpoint = CursorCheckpoint::new(&cursor);
     let idle_timeout = Duration::from_secs(state.config.stream_idle_timeout_secs);
     let mut first_connection = true;
 
@@ -1757,17 +1758,26 @@ pub async fn run_stream_listener(
         first_connection = false;
 
         let cursor_before = cursor.clone();
-        tokio::select! {
-            result = stream_once(&state, &client, &mut cursor, idle_timeout) => {
+        let shutdown_requested = tokio::select! {
+            result = stream_once(&state, &client, &mut cursor, &mut checkpoint, idle_timeout) => {
                 match result {
                     Ok(()) => debug!("Horizon stream closed by server; reconnecting"),
                     Err(e) => warn!(error = %e, "Horizon stream dropped; reconnecting"),
                 }
+                false
             }
             _ = shutdown.changed() => {
                 info!("Horizon stream listener shutting down");
-                return TaskExit::ShutdownRequested;
+                true
             }
+        };
+
+        /* Persist whatever progress the batched checkpoint is still holding,
+        so a clean stop or reconnect never loses more than the in-memory
+        cursor already covers. */
+        checkpoint.flush(&state, &cursor).await;
+        if shutdown_requested {
+            return TaskExit::ShutdownRequested;
         }
 
         if cursor != cursor_before {
@@ -1815,9 +1825,63 @@ async fn stream_starting_cursor(state: &Arc<AppState>) -> String {
     "now".to_string()
 }
 
+/// How many events may be processed before the stream cursor is written to the
+/// DB. Writes are batched so a catch-up replay does not compete with settlement
+/// for SQLite's single writer.
+const STREAM_CURSOR_CHECKPOINT_EVENTS: u32 = 100;
+/// The longest the persisted stream cursor may lag the in-memory one while
+/// events are arriving.
+const STREAM_CURSOR_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Tracks the cursor last written to the DB so the stream persists it in
+/// batches rather than once per event. Re-processing the few events after a
+/// crash is harmless thanks to `processed_transactions`.
+struct CursorCheckpoint {
+    saved: String,
+    events_since_save: u32,
+    last_save: Instant,
+}
+
+impl CursorCheckpoint {
+    fn new(starting: &str) -> Self {
+        Self {
+            saved: starting.to_string(),
+            events_since_save: 0,
+            last_save: Instant::now(),
+        }
+    }
+
+    /// Note one processed event, persisting `cursor` if the batch is full or
+    /// the interval has elapsed.
+    async fn record_event(&mut self, state: &Arc<AppState>, cursor: &str) {
+        self.events_since_save += 1;
+        if self.events_since_save >= STREAM_CURSOR_CHECKPOINT_EVENTS
+            || self.last_save.elapsed() >= STREAM_CURSOR_CHECKPOINT_INTERVAL
+        {
+            self.flush(state, cursor).await;
+        }
+    }
+
+    /// Persist `cursor` if it differs from the last saved value. A write failure
+    /// is logged and tolerated: the in-memory cursor still covers reconnects
+    /// within this process, and the poller remains the backstop across restarts.
+    async fn flush(&mut self, state: &Arc<AppState>, cursor: &str) {
+        if cursor == self.saved {
+            return;
+        }
+        match db::set_state(&state.pool, STREAM_CURSOR_KEY, cursor).await {
+            Ok(()) => self.saved = cursor.to_string(),
+            Err(e) => warn!(error = %e, "failed to persist stream cursor"),
+        }
+        self.events_since_save = 0;
+        self.last_save = Instant::now();
+    }
+}
+
 /// Open one SSE connection and process events until the stream ends, errors,
 /// or goes `idle_timeout` without delivering a single byte. Advances `cursor`
-/// to the latest event `id` so a reconnect resumes cleanly.
+/// to the latest event `id` so a reconnect resumes cleanly; the DB copy is
+/// written through `checkpoint`.
 ///
 /// The dedicated stream client (built by [`run_stream_listener`]) carries no
 /// overall request timeout — the connection is meant to live indefinitely —
@@ -1833,6 +1897,7 @@ async fn stream_once(
     state: &Arc<AppState>,
     client: &reqwest::Client,
     cursor: &mut String,
+    checkpoint: &mut CursorCheckpoint,
     idle_timeout: Duration,
 ) -> anyhow::Result<()> {
     let url = payments_url(
@@ -1875,6 +1940,7 @@ async fn stream_once(
             let block: Vec<u8> = buf.drain(..end).collect();
             let text = String::from_utf8_lossy(&block);
             handle_stream_event(state, &text, cursor).await;
+            checkpoint.record_event(state, cursor).await;
         }
     }
 
@@ -1900,18 +1966,12 @@ fn find_event_end(buf: &[u8]) -> Option<usize> {
 async fn handle_stream_event(state: &Arc<AppState>, block: &str, cursor: &mut String) {
     let ev = parse_sse_block(block);
 
-    /* Advance the reconnect cursor as soon as we learn a newer event id, and
-    persist it so a restart resumes here rather than re-baselining at the live
-    edge (issue #228). Stored under the stream's own key so it never fights
-    with the poller's cursor. A write failure is logged and tolerated: the
-    in-memory cursor still covers reconnects within this process, and the
-    poller remains the backstop across restarts. */
+    /* Advance the reconnect cursor as soon as we learn a newer event id. It is
+    persisted in batches by `CursorCheckpoint` so a restart resumes near here
+    rather than re-baselining at the live edge (issue #228). */
     if let Some(id) = ev.id
         && id != *cursor
     {
-        if let Err(e) = db::set_state(&state.pool, STREAM_CURSOR_KEY, &id).await {
-            warn!(error = %e, "failed to persist stream cursor");
-        }
         *cursor = id;
     }
 
