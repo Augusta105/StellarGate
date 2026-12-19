@@ -768,6 +768,14 @@ async fn issue_api_key(
 
     let content_type = req.headers().get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok()).unwrap_or("");
+    /* Optional Idempotency-Key, scoped per merchant. An empty value is absent. */
+    let idempotency_key = req
+        .headers()
+        .get("Idempotency-Key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_owned);
     let bytes = to_bytes(req.into_body(), MAX_BODY_BYTES)
         .await
         .map_err(|_| AppError::bad_request("invalid_request", "invalid request body"))?;
@@ -801,34 +809,77 @@ async fn issue_api_key(
     }
 
     let (raw_key, prefix) = db::generate_api_key();
-    let key_id = db::create_api_key(
-        &state.pool,
-        &merchant_id,
-        &raw_key,
-        &prefix,
-        label.as_deref(),
-        scope,
-    )
-    .await?;
+    let issued = match &idempotency_key {
+        Some(key) => {
+            db::create_api_key_idempotent(
+                &state.pool,
+                &merchant_id,
+                key,
+                &raw_key,
+                &prefix,
+                label.as_deref(),
+                scope,
+            )
+            .await?
+        }
+        None => db::IssuedKey::Created(
+            db::create_api_key(&state.pool, &merchant_id, &raw_key, &prefix, label.as_deref(), scope)
+                .await?,
+        ),
+    };
+
+    let key_id = match issued {
+        db::IssuedKey::Created(key_id) => {
+            tracing::info!(
+                audit = true,
+                action = "api_key.issue",
+                actor = "admin",
+                outcome = "issued",
+                %merchant_id,
+                %key_id,
+                "api key issued"
+            );
+            return Ok((
+                StatusCode::CREATED,
+                Json(json!({
+                    "key_id": key_id,
+                    "api_key": raw_key,
+                    "prefix": prefix,
+                    "label": label,
+                    "scope": scope.as_str(),
+                })),
+            ));
+        }
+        db::IssuedKey::Replayed(key_id) => key_id,
+    };
+
+    /* Replay: the earlier request already minted this key, and its secret was
+    shown only in that response. Return metadata only, and tell the caller that
+    if they never received the secret, the key is live but unusable by them and
+    should be revoked. */
+    let info = db::get_api_key_info(&state.pool, &merchant_id, &key_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("api_key_not_found", "api key not found"))?;
 
     tracing::info!(
         audit = true,
         action = "api_key.issue",
         actor = "admin",
-        outcome = "issued",
+        outcome = "replayed",
         %merchant_id,
         %key_id,
-        "api key issued"
+        "api key issue replayed by idempotency key"
     );
 
     Ok((
-        StatusCode::CREATED,
+        StatusCode::OK,
         Json(json!({
-            "key_id": key_id,
-            "api_key": raw_key,
-            "prefix": prefix,
-            "label": label,
-            "scope": scope.as_str(),
+            "key_id": info.id,
+            "prefix": info.prefix,
+            "label": info.label,
+            "scope": info.scope.as_str(),
+            "replayed": true,
+            "revoke_if_secret_not_received": true,
         })),
     ))
 }

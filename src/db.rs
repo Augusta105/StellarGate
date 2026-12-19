@@ -453,6 +453,21 @@ pub async fn migrate(pool: &Db) -> Result<()> {
     .execute(&mut *tx)
     .await?;
 
+    /* Idempotency keys for API key issuance, kept apart from the payment table
+    above because the value is a key id, not a payment id. Scoped per merchant
+    like payment keys. */
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS api_key_idempotency_keys (
+            merchant_id TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            key_id TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+            PRIMARY KEY (merchant_id, idempotency_key)
+        )",
+    )
+    .execute(&mut *tx)
+    .await?;
+
     /* Every on-chain transaction we credit to an intent, one row per
     (payment_id, tx_hash, operation_index). The cumulative received amount for
     an intent is the SUM of `amount_stroops` over its rows, so re-seeing a
@@ -1910,6 +1925,96 @@ pub async fn create_api_key(
     .execute(pool)
     .await?;
     Ok(id)
+}
+
+/// Outcome of an idempotent key issuance.
+#[derive(Debug)]
+pub enum IssuedKey {
+    /// A new key was minted; the caller holds its secret.
+    Created(String),
+    /// The idempotency key was already used; carries the earlier key's id.
+    /// No new secret was minted, so the caller never sees this one.
+    Replayed(String),
+}
+
+/// Issue a key under `(merchant_id, idempotency_key)`. The mapping row and the
+/// key row are written in one transaction, so a replay can never observe a
+/// mapping to a key that does not exist, and a lost race mints no second key.
+pub async fn create_api_key_idempotent(
+    pool: &Db,
+    merchant_id: &str,
+    idempotency_key: &str,
+    raw_key: &str,
+    prefix: &str,
+    label: Option<&str>,
+    scope: KeyScope,
+) -> Result<IssuedKey> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut tx = pool.begin().await?;
+
+    let reserved = sqlx::query(
+        "INSERT INTO api_key_idempotency_keys (merchant_id, idempotency_key, key_id)
+         VALUES (?, ?, ?)
+         ON CONFLICT(merchant_id, idempotency_key) DO NOTHING",
+    )
+    .bind(merchant_id)
+    .bind(idempotency_key)
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    if reserved == 0 {
+        let existing: String = sqlx::query_scalar(
+            "SELECT key_id FROM api_key_idempotency_keys
+             WHERE merchant_id = ? AND idempotency_key = ?",
+        )
+        .bind(merchant_id)
+        .bind(idempotency_key)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.rollback().await?;
+        return Ok(IssuedKey::Replayed(existing));
+    }
+
+    sqlx::query(
+        "INSERT INTO api_keys (id, merchant_id, key_hash, prefix, label, scope)
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(merchant_id)
+    .bind(hash_api_key(raw_key))
+    .bind(prefix)
+    .bind(label)
+    .bind(scope.as_str())
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(IssuedKey::Created(id))
+}
+
+/// Fetch one key's metadata for a merchant. Never returns the secret.
+pub async fn get_api_key_info(pool: &Db, merchant_id: &str, key_id: &str) -> Result<Option<ApiKeyInfo>> {
+    let row: Option<(String, String, Option<String>, String, String, Option<String>, Option<String>)> =
+        sqlx::query_as(
+            "SELECT id, prefix, label, scope, created_at, last_used_at, revoked_at
+               FROM api_keys WHERE merchant_id = ? AND id = ?",
+        )
+        .bind(merchant_id)
+        .bind(key_id)
+        .fetch_optional(pool)
+        .await?;
+
+    Ok(row.map(|(id, prefix, label, scope, created_at, last_used_at, revoked_at)| ApiKeyInfo {
+        id,
+        prefix,
+        label,
+        scope: KeyScope::parse(&scope).unwrap_or(KeyScope::Write),
+        created_at,
+        last_used_at,
+        revoked_at,
+    }))
 }
 
 /// Resolve a raw API key to its merchant, rejecting revoked keys.
