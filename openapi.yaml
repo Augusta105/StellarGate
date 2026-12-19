@@ -1876,6 +1876,13 @@ components:
           maxLength: 100
           description: Optional free-text label to help identify this key later
           example: rotation-2026-08
+        expires_at:
+          type: [string, "null"]
+          format: date-time
+          description: >-
+            Optional RFC 3339 instant after which the key is rejected. Must be
+            in the future. Omit (or null) for a key that never expires.
+          example: "2027-06-30T00:00:00Z"
 
     IssueKeyResponse:
       type: object
@@ -1919,9 +1926,16 @@ components:
         revoked_at:
           type: [string, "null"]
           format: date-time
+        expires_at:
+          type: [string, "null"]
+          format: date-time
+          description: When the key stops being accepted; null if it never expires
+        expired:
+          type: boolean
+          description: true once expires_at has passed
         active:
           type: boolean
-          description: true when revoked_at is null
+          description: true when the key is neither revoked nor expired
 
     ListApiKeysResponse:
       type: object

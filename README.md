@@ -547,6 +547,7 @@ until it finished; a backlog drains over several cycles instead.
 | Variable | Description | Default |
 |---|---|---|
 | `ADMIN_PROVISIONING_SECRET` | Required via `X-Admin-Secret` to call `POST /merchants`. Unset disables provisioning entirely (always `401`). | _(unset — disabled)_ |
+| `ADMIN_TOKENS` | Per-operator admin credentials as `name:<sha256-hex>[,…]`. An operator sends their token via `X-Admin-Secret`, and audit logs record their `name` as `actor`. Store `printf %s "$TOKEN" \| sha256sum`, not the token. Remove an entry and restart to revoke that operator. Can be used alongside `ADMIN_PROVISIONING_SECRET`, which is audited as `admin`. | _(unset — none)_ |
 | `METRICS_TOKEN` | Required via `Authorization: Bearer <token>` to call `GET /metrics`. Unset disables scraping entirely (always `401`) — the endpoint exposes auth outcome counters and webhook delivery volume, so it must not be reachable anonymously by default (issue #250). | _(unset — disabled)_ |
 | `CORS_ALLOWED_ORIGINS` | Comma-separated origins, each in the browser `Origin` form `scheme://host[:port]` (e.g. `https://app.example.com`). A single trailing `/` is accepted. Paths, query strings, fragments, credentials, scheme-less hosts and `*` abort boot, naming the bad entry (issue #970). **Required** on `public`; omitting on testnet falls back to permissive with a warning. | _(unset)_ |
 | `RATE_LIMIT_REQUESTS_PER_SEC` | Base per-IP limit. Write routes get this rate; read-only routes get 5×. Must be `> 0` — boot fails otherwise; there is no "disabled" value. | `10` |
@@ -1642,7 +1643,7 @@ select on the `audit` field.
 |---|---|
 | `audit` | Always `true`. The marker field to select on. |
 | `action` | What happened, as `resource.verb` — see the table below. |
-| `actor` | `"merchant"` (acting via their API key) or `"admin"` (acting via `X-Admin-Secret`). |
+| `actor` | `"merchant"` (acting via their API key), the operator's `ADMIN_TOKENS` name (acting via `X-Admin-Secret`), or `"admin"` for the shared `ADMIN_PROVISIONING_SECRET`. |
 | `merchant_id` | The merchant that owns the credential used, or (for `merchant.provision`) the merchant just created. |
 | `source_ip` | The same attributed client IP used for rate limiting and auth logs — see "Client IP attribution" above. |
 | `request_id` | The request's `X-Request-Id`, so an audit event can be correlated with the access log line and response header for the same request. |

@@ -310,11 +310,25 @@ pub async fn migrate(pool: &Db) -> Result<()> {
             label TEXT,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
             last_used_at TEXT,
-            revoked_at TEXT
+            revoked_at TEXT,
+            expires_at TEXT
         )",
     )
     .execute(&mut *tx)
     .await?;
+
+    /* Databases created before optional key expiry (issue #1198) lack the
+    column. Add it nullable: NULL means the key never expires. */
+    let has_key_expires_at: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('api_keys') WHERE name = 'expires_at'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if has_key_expires_at == 0 {
+        sqlx::query("ALTER TABLE api_keys ADD COLUMN expires_at TEXT")
+            .execute(&mut *tx)
+            .await?;
+    }
 
     /* idx_api_keys_hash duplicates the automatic unique index SQLite creates for
     the UNIQUE constraint on api_keys.key_hash (issue #1002). The constraint
@@ -331,14 +345,18 @@ pub async fn migrate(pool: &Db) -> Result<()> {
     revoke a merchant's last active key atomically, but this trigger enforces
     the same invariant in the database itself, so any other code path (or a
     future regression) that tombstones the final active key is rejected
-    within the same statement/transaction. */
+    within the same statement/transaction. "Active" here means usable: not
+    revoked and not past `expires_at` (issue #1198), so an expired key cannot
+    keep a merchant's revocation guard satisfied. */
     sqlx::query(
         "CREATE TRIGGER IF NOT EXISTS trg_api_keys_keep_one_active
          BEFORE UPDATE OF revoked_at ON api_keys
          WHEN OLD.revoked_at IS NULL
           AND NEW.revoked_at IS NOT NULL
           AND (SELECT COUNT(*) FROM api_keys
-                WHERE merchant_id = OLD.merchant_id AND revoked_at IS NULL) <= 1
+                WHERE merchant_id = OLD.merchant_id AND revoked_at IS NULL
+                  AND (expires_at IS NULL
+                       OR expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now'))) <= 1
          BEGIN
              SELECT RAISE(ABORT, 'last_active_key');
          END",
@@ -1884,6 +1902,10 @@ pub struct ApiKeyInfo {
     pub created_at: String,
     pub last_used_at: Option<String>,
     pub revoked_at: Option<String>,
+    pub expires_at: Option<String>,
+    /// True once `expires_at` has passed. Computed by the database against the
+    /// same clock `find_merchant_by_key` uses, so the two always agree.
+    pub expired: bool,
 }
 
 /// Characters of the raw key kept in `prefix` for display.
@@ -1908,29 +1930,35 @@ pub fn generate_api_key() -> (String, String) {
 }
 
 /// Store a new API key for a merchant. Only the digest is persisted.
+///
+/// `expires_at` is a Unix timestamp (seconds, UTC); `None` means the key never
+/// expires. It is stored in the same `YYYY-MM-DDTHH:MM:SSZ` form as every other
+/// timestamp so it compares correctly against `strftime('now')` in SQL.
 pub async fn create_api_key(
     pool: &Db,
     merchant_id: &str,
     raw_key: &str,
     prefix: &str,
     label: Option<&str>,
+    expires_at: Option<i64>,
 ) -> Result<String> {
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
-        "INSERT INTO api_keys (id, merchant_id, key_hash, prefix, label)
-         VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO api_keys (id, merchant_id, key_hash, prefix, label, expires_at)
+         VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', ?, 'unixepoch'))",
     )
     .bind(&id)
     .bind(merchant_id)
     .bind(hash_api_key(raw_key))
     .bind(prefix)
     .bind(label)
+    .bind(expires_at)
     .execute(pool)
     .await?;
     Ok(id)
 }
 
-/// Resolve a raw API key to its merchant, rejecting revoked keys.
+/// Resolve a raw API key to its merchant, rejecting revoked and expired keys.
 ///
 /// Also refreshes `last_used_at`, but at most once a minute per key: this runs
 /// on every authenticated request, and SQLite takes a write lock for each
@@ -1941,7 +1969,10 @@ pub async fn find_merchant_by_key(pool: &Db, raw_key: &str) -> Result<Option<Str
     let hash = hash_api_key(raw_key);
 
     let row: Option<(String, String)> = sqlx::query_as(
-        "SELECT id, merchant_id FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL",
+        "SELECT id, merchant_id FROM api_keys
+          WHERE key_hash = ?
+            AND revoked_at IS NULL
+            AND (expires_at IS NULL OR expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
     )
     .bind(&hash)
     .fetch_optional(pool)
@@ -1975,7 +2006,8 @@ pub async fn find_merchant_by_key(pool: &Db, raw_key: &str) -> Result<Option<Str
 /// Every key issued to a merchant, newest first, including revoked ones so the
 /// history stays visible.
 pub async fn list_api_keys(pool: &Db, merchant_id: &str) -> Result<Vec<ApiKeyInfo>> {
-    /// (id, prefix, label, created_at, last_used_at, revoked_at) as selected below.
+    /// (id, prefix, label, created_at, last_used_at, revoked_at, expires_at, expired)
+    /// as selected below.
     type KeyRow = (
         String,
         String,
@@ -1983,10 +2015,14 @@ pub async fn list_api_keys(pool: &Db, merchant_id: &str) -> Result<Vec<ApiKeyInf
         String,
         Option<String>,
         Option<String>,
+        Option<String>,
+        bool,
     );
 
     let rows: Vec<KeyRow> = sqlx::query_as(
-        "SELECT id, prefix, label, created_at, last_used_at, revoked_at
+        "SELECT id, prefix, label, created_at, last_used_at, revoked_at, expires_at,
+                (expires_at IS NOT NULL
+                 AND expires_at <= strftime('%Y-%m-%dT%H:%M:%SZ','now')) AS expired
                FROM api_keys WHERE merchant_id = ? ORDER BY created_at DESC, id DESC",
     )
     .bind(merchant_id)
@@ -1996,13 +2032,17 @@ pub async fn list_api_keys(pool: &Db, merchant_id: &str) -> Result<Vec<ApiKeyInf
     Ok(rows
         .into_iter()
         .map(
-            |(id, prefix, label, created_at, last_used_at, revoked_at)| ApiKeyInfo {
-                id,
-                prefix,
-                label,
-                created_at,
-                last_used_at,
-                revoked_at,
+            |(id, prefix, label, created_at, last_used_at, revoked_at, expires_at, expired)| {
+                ApiKeyInfo {
+                    id,
+                    prefix,
+                    label,
+                    created_at,
+                    last_used_at,
+                    revoked_at,
+                    expires_at,
+                    expired,
+                }
             },
         )
         .collect())
@@ -2058,7 +2098,9 @@ pub async fn revoke_api_key(
             AND merchant_id = ?
             AND revoked_at IS NULL
             AND (SELECT COUNT(*) FROM api_keys
-                  WHERE merchant_id = ? AND revoked_at IS NULL) > 1",
+                  WHERE merchant_id = ? AND revoked_at IS NULL
+                    AND (expires_at IS NULL
+                         OR expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now'))) > 1",
     )
     .bind(key_id)
     .bind(merchant_id)
@@ -2221,7 +2263,7 @@ mod tests {
             .await
             .expect("creating merchant m1 should succeed");
         let (raw2, prefix2) = generate_api_key();
-        create_api_key(&pool, "m1", &raw2, &prefix2, None)
+        create_api_key(&pool, "m1", &raw2, &prefix2, None, None)
             .await
             .expect("creating a second API key for the merchant should succeed");
 
