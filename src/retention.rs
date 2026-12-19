@@ -158,6 +158,7 @@ mod tests {
             trustline_check_interval_secs: 3600,
             poll_max_pages_per_cycle: 50,
             payment_ttl_secs: 3600,
+            fiat_rates: Vec::new(),
             rate_limit_requests_per_sec: 1000,
             db_pool_max_connections: 1,
             db_busy_timeout_ms: 5000,

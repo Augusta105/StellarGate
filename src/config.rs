@@ -95,6 +95,56 @@ impl AcceptedAsset {
     }
 }
 
+/// A fixed fiat exchange rate for pricing an intent in a fiat currency.
+///
+/// `rate` is the amount of `currency` one whole unit of `asset` is worth, as a
+/// decimal string with at most 7 places (e.g. `XLM/USD=0.12` means 1 XLM = 0.12
+/// USD). Configure via `FIAT_RATES` as comma-separated `ASSET/CURRENCY=RATE`
+/// entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FiatRate {
+    pub asset: String,
+    pub currency: String,
+    pub rate: String,
+}
+
+impl FiatRate {
+    /// Parse `FIAT_RATES`. A malformed entry or non-positive rate is an error so
+    /// a mistyped rate aborts boot instead of quoting intents at a wrong price.
+    pub(crate) fn parse_list(raw: &str) -> Result<Vec<Self>> {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|entry| {
+                let invalid = || {
+                    anyhow::anyhow!(
+                        "FIAT_RATES contains an invalid entry {entry:?}. Expected \
+                         ASSET/CURRENCY=RATE with a positive rate of at most 7 decimal \
+                         places, e.g. XLM/USD=0.12. Fix or remove the bad entry."
+                    )
+                };
+                let (pair, rate) = entry.split_once('=').ok_or_else(invalid)?;
+                let (asset, currency) = pair.split_once('/').ok_or_else(invalid)?;
+                let asset = asset.trim().to_uppercase();
+                let currency = currency.trim().to_uppercase();
+                let rate = rate.trim();
+                let well_formed = !asset.is_empty()
+                    && currency.len() == 3
+                    && currency.chars().all(|c| c.is_ascii_alphabetic())
+                    && crate::money::is_valid_amount(rate);
+                if !well_formed {
+                    return Err(invalid());
+                }
+                Ok(FiatRate {
+                    asset,
+                    currency,
+                    rate: rate.to_string(),
+                })
+            })
+            .collect()
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub port: u16,
@@ -109,6 +159,10 @@ pub struct Config {
     /// Assets the gateway will accept, validated on POST /payments and in verify().
     /// Configure via ACCEPTED_ASSETS=XLM,USDC:GISSUER (comma-separated).
     pub accepted_assets: Vec<AcceptedAsset>,
+    /// Fixed fiat rates for `POST /payments` requests that price an intent in a
+    /// fiat currency (`price`) instead of an on-chain `amount`. Configure via
+    /// `FIAT_RATES`; empty means no fiat pricing is available.
+    pub fiat_rates: Vec<FiatRate>,
     pub webhook_secret: String,
     pub webhook_retry_attempts: u32,
     /// Base delay between inline retry attempts, in milliseconds. This is the
@@ -337,6 +391,7 @@ impl Config {
                 AcceptedAsset::parse_list(&raw)
             }
         };
+        let fiat_rates = FiatRate::parse_list(&std::env::var("FIAT_RATES").unwrap_or_default())?;
         tracing::info!(
             network = %network,
             accepted_assets = %accepted_assets
@@ -361,6 +416,7 @@ impl Config {
             horizon_url,
             gateway_public,
             accepted_assets,
+            fiat_rates,
             webhook_secret,
             allowed_webhook_schemes,
             webhook_retry_attempts: parse_env("WEBHOOK_RETRY_ATTEMPTS", 3)?,
@@ -1119,6 +1175,7 @@ mod tests {
             trustline_check_interval_secs: 3600,
             poll_max_pages_per_cycle: 50,
             payment_ttl_secs: 3600,
+            fiat_rates: Vec::new(),
             rate_limit_requests_per_sec: 10,
             db_pool_max_connections: 10,
             db_busy_timeout_ms: 5000,
@@ -1604,6 +1661,7 @@ mod tests {
             trustline_check_interval_secs: 3600,
             poll_max_pages_per_cycle: 50,
             payment_ttl_secs: 3600,
+            fiat_rates: Vec::new(),
             rate_limit_requests_per_sec: 10,
             db_pool_max_connections: 10,
             db_busy_timeout_ms: 5000,

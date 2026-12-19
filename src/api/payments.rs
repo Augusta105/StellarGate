@@ -175,14 +175,65 @@ where
 
 #[derive(Deserialize)]
 pub struct CreatePaymentRequest {
-    pub amount: String,
+    /// An on-chain amount of `asset`. Exactly one of `amount` or `price` must be
+    /// given.
+    pub amount: Option<String>,
+    /// A fiat price, converted to `asset` at the configured rate and recorded on
+    /// the intent as a quote. Exactly one of `amount` or `price` must be given.
+    pub price: Option<PriceRequest>,
     #[serde(default = "default_asset")]
     pub asset: String,
     pub webhook_url: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct PriceRequest {
+    pub currency: String,
+    pub amount: String,
+}
+
 fn default_asset() -> String {
     "XLM".into()
+}
+
+/// Convert a fiat `price` into an amount of `asset` at the configured rate,
+/// returning that amount together with the quote it was derived from.
+fn quote_price(
+    rates: &[crate::config::FiatRate],
+    asset: &str,
+    price: &PriceRequest,
+) -> Result<(String, db::PaymentQuote), AppError> {
+    let currency = price.currency.to_uppercase();
+    if currency.len() != 3 || !currency.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Err(AppError::bad_request(
+            "invalid_currency",
+            "price.currency must be a 3-letter ISO 4217 code, e.g. USD",
+        ));
+    }
+    if !money::is_valid_amount(&price.amount) {
+        return Err(AppError::bad_request(
+            "invalid_amount",
+            "price.amount must be a positive number with at most 7 decimal places",
+        ));
+    }
+    let Some(rate) = rates
+        .iter()
+        .find(|r| r.asset == asset && r.currency == currency)
+    else {
+        return Err(AppError::bad_request(
+            "unsupported_currency",
+            format!("no rate configured for {currency}/{asset}"),
+        ));
+    };
+    let stroops = money::fiat_to_asset_stroops(&price.amount, &rate.rate).ok_or_else(|| {
+        AppError::bad_request("invalid_amount", "price converts to an out-of-range amount")
+    })?;
+    let quote = db::PaymentQuote {
+        currency,
+        price_amount: price.amount.clone(),
+        rate: rate.rate.clone(),
+    };
+    Ok((money::stroops_to_string(stroops), quote))
 }
 
 pub async fn create(
@@ -210,12 +261,27 @@ pub async fn create(
             format!("unsupported asset '{}'; supported: {}", body.asset, codes),
         ));
     };
-    if !money::is_valid_amount(&body.amount) {
-        return Err(AppError::bad_request(
-            "invalid_amount",
-            "amount must be a positive number with at most 7 decimal places",
-        ));
-    }
+    let (amount, quote) = match (&body.amount, &body.price) {
+        (Some(amount), None) => {
+            if !money::is_valid_amount(amount) {
+                return Err(AppError::bad_request(
+                    "invalid_amount",
+                    "amount must be a positive number with at most 7 decimal places",
+                ));
+            }
+            (amount.clone(), None)
+        }
+        (None, Some(price)) => {
+            let (amount, quote) = quote_price(&state.config.fiat_rates, &asset, price)?;
+            (amount, Some(quote))
+        }
+        _ => {
+            return Err(AppError::bad_request(
+                "invalid_request",
+                "provide exactly one of amount or price",
+            ));
+        }
+    };
     if let Some(url) = &body.webhook_url {
         if url.len() > 2048 {
             return Err(AppError::bad_request(
@@ -323,19 +389,20 @@ pub async fn create(
 
     let memo = generate_unique_memo(&state.pool).await?;
 
-    let payment = db::create_payment(
+    let payment = db::create_payment_quoted(
         &state.pool,
         db::NewPayment {
             id: &id,
             merchant_id: &merchant_id,
             destination_address: &state.config.gateway_public,
             memo: &memo,
-            amount: &body.amount,
+            amount: &amount,
             asset: &asset,
             asset_issuer: accepted_asset.issuer.as_deref(),
             webhook_url: body.webhook_url.as_deref(),
             ttl_secs: state.config.payment_ttl_secs as i64,
         },
+        quote.as_ref(),
     )
     .await?;
 
@@ -934,6 +1001,10 @@ mod tests {
             created_at: "2024-01-01T00:00:00Z".into(),
             updated_at: "2024-01-01T00:00:00Z".into(),
             expires_at: "2024-01-01T01:00:00Z".into(),
+            price_currency: None,
+            price_amount: None,
+            quote_rate: None,
+            quoted_at: None,
         }
     }
 

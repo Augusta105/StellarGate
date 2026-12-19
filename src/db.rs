@@ -79,7 +79,11 @@ pub async fn migrate(pool: &Db) -> Result<()> {
             paid_amount TEXT,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
             updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
-            expires_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now','+1 hour'))
+            expires_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now','+1 hour')),
+            price_currency TEXT,
+            price_amount TEXT,
+            quote_rate TEXT,
+            quoted_at TEXT
         )",
     )
     .execute(&mut *tx)
@@ -126,6 +130,32 @@ pub async fn migrate(pool: &Db) -> Result<()> {
         sqlx::query("ALTER TABLE payments ADD COLUMN asset_issuer TEXT")
             .execute(&mut *tx)
             .await?;
+    }
+
+    /* A fiat-priced intent (`price` on POST /payments) records the quote it was
+    priced at: the fiat currency and amount, the rate used, and when it was
+    taken. Its expiry is the intent's own `expires_at`, so the quote lapses with
+    the TTL. All four are nullable: NULL means the intent was created with an
+    on-chain `amount` and has no quote. */
+    for (column, decl) in [
+        ("price_currency", "TEXT"),
+        ("price_amount", "TEXT"),
+        ("quote_rate", "TEXT"),
+        ("quoted_at", "TEXT"),
+    ] {
+        let present: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('payments') WHERE name = ?",
+        )
+        .bind(column)
+        .fetch_one(&mut *tx)
+        .await?;
+        if present == 0 {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE payments ADD COLUMN {column} {decl}"
+            )))
+            .execute(&mut *tx)
+            .await?;
+        }
     }
 
     /* idx_payments_memo duplicates the automatic unique index SQLite creates for
@@ -581,7 +611,11 @@ const PAYMENTS_REBUILD_DDL: &str = "CREATE TABLE payments (
             paid_amount TEXT,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
             updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
-            expires_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now','+1 hour'))
+            expires_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now','+1 hour')),
+            price_currency TEXT,
+            price_amount TEXT,
+            quote_rate TEXT,
+            quoted_at TEXT
         )";
 
 /// Final DDL for `webhook_deliveries`, used when rebuilding a table created
@@ -776,6 +810,15 @@ pub struct Payment {
     pub updated_at: String,
     /// When this intent stops being `pending` and is swept to `expired`.
     pub expires_at: String,
+    /// Fiat currency the intent was priced in, when created with `price`.
+    pub price_currency: Option<String>,
+    /// The fiat amount the intent was priced at, when created with `price`.
+    pub price_amount: Option<String>,
+    /// Fiat per one unit of `asset` used to convert `price_amount` into
+    /// `amount`, when created with `price`.
+    pub quote_rate: Option<String>,
+    /// When the quote was taken, when created with `price`.
+    pub quoted_at: Option<String>,
 }
 
 fn row_to_payment(row: &sqlx::sqlite::SqliteRow) -> Payment {
@@ -794,6 +837,10 @@ fn row_to_payment(row: &sqlx::sqlite::SqliteRow) -> Payment {
         created_at: normalize_ts(&row.get::<String, _>("created_at")),
         updated_at: normalize_ts(&row.get::<String, _>("updated_at")),
         expires_at: normalize_ts(&row.get::<String, _>("expires_at")),
+        price_currency: row.get("price_currency"),
+        price_amount: row.get("price_amount"),
+        quote_rate: row.get("quote_rate"),
+        quoted_at: row.get::<Option<String>, _>("quoted_at").map(|t| normalize_ts(&t)),
     }
 }
 
@@ -815,7 +862,29 @@ pub struct NewPayment<'a> {
     pub ttl_secs: i64,
 }
 
+/// The fiat quote an intent was priced at, persisted alongside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaymentQuote {
+    /// Fiat currency code, e.g. `USD`.
+    pub currency: String,
+    /// The fiat amount being charged, e.g. `10.00`.
+    pub price_amount: String,
+    /// Fiat per one unit of the intent's asset, e.g. `0.12`.
+    pub rate: String,
+}
+
 pub async fn create_payment(pool: &Db, new: NewPayment<'_>) -> Result<Payment> {
+    create_payment_quoted(pool, new, None).await
+}
+
+/// [`create_payment`], additionally recording the fiat `quote` the intent's
+/// `amount` was derived from. `quoted_at` is stamped by SQLite at insert time,
+/// on the same clock as `created_at`.
+pub async fn create_payment_quoted(
+    pool: &Db,
+    new: NewPayment<'_>,
+    quote: Option<&PaymentQuote>,
+) -> Result<Payment> {
     /* Canonicalize the amount: parse to stroops, then convert back to the
     canonical string representation. This ensures "10.00", "10.0", and "10"
     all serialize identically, eliminating spurious string-based comparisons
@@ -828,8 +897,11 @@ pub async fn create_payment(pool: &Db, new: NewPayment<'_>) -> Result<Payment> {
     clock and RFC 3339 format as created_at. */
     let ttl_modifier = format!("{:+} seconds", new.ttl_secs);
     sqlx::query(
-        "INSERT INTO payments (id, merchant_id, destination_address, memo, amount, asset, asset_issuer, webhook_url, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now',?))",
+        "INSERT INTO payments (id, merchant_id, destination_address, memo, amount, asset, asset_issuer, webhook_url, expires_at,
+                               price_currency, price_amount, quote_rate, quoted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now',?),
+                 ?, ?, ?,
+                 CASE WHEN ? THEN strftime('%Y-%m-%dT%H:%M:%SZ','now') END)",
     )
     .bind(new.id)
     .bind(new.merchant_id)
@@ -840,6 +912,10 @@ pub async fn create_payment(pool: &Db, new: NewPayment<'_>) -> Result<Payment> {
     .bind(new.asset_issuer)
     .bind(new.webhook_url)
     .bind(&ttl_modifier)
+    .bind(quote.map(|q| q.currency.as_str()))
+    .bind(quote.map(|q| q.price_amount.as_str()))
+    .bind(quote.map(|q| q.rate.as_str()))
+    .bind(quote.is_some())
     .execute(pool)
     .await?;
 
@@ -895,7 +971,8 @@ pub async fn save_idempotency_key(
 pub async fn get_payment(pool: &Db, id: &str) -> Result<Option<Payment>> {
     let row = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at
+                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                price_currency, price_amount, quote_rate, quoted_at
          FROM payments WHERE id = ?",
     )
     .bind(id)
@@ -916,7 +993,8 @@ pub async fn list_payments(
 ) -> Result<(Vec<Payment>, i64)> {
     let rows = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at
+                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                price_currency, price_amount, quote_rate, quoted_at
          FROM payments
          WHERE merchant_id = ?
            AND (? IS NULL OR status = ?)
@@ -968,7 +1046,8 @@ pub async fn list_payments_keyset(
     let (cursor_ts, cursor_id) = cursor.unwrap_or(("9999-12-31T23:59:59Z", ""));
     let rows = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at
+                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                price_currency, price_amount, quote_rate, quoted_at
          FROM payments
          WHERE merchant_id = ?
            AND (? IS NULL OR status = ?)
@@ -1012,7 +1091,8 @@ pub async fn payments_summary(pool: &Db, merchant_id: &str) -> Result<Vec<(Strin
 pub async fn list_pending(pool: &Db) -> Result<Vec<Payment>> {
     let rows = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at
+                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                price_currency, price_amount, quote_rate, quoted_at
          FROM payments
          WHERE status IN ('pending', 'underpaid')
            AND expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now')
@@ -1045,7 +1125,8 @@ pub async fn earliest_open_created_at(pool: &Db) -> Result<Option<String>> {
 pub async fn expire_overdue(pool: &Db, batch_size: i64) -> Result<Vec<Payment>> {
     let overdue = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at
+                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                price_currency, price_amount, quote_rate, quoted_at
          FROM payments
          WHERE status IN ('pending', 'underpaid')
            AND expires_at <= strftime('%Y-%m-%dT%H:%M:%SZ','now')
@@ -1083,7 +1164,8 @@ pub async fn expire_overdue(pool: &Db, batch_size: i64) -> Result<Vec<Payment>> 
 pub async fn find_pending_by_memo(pool: &Db, memo: &str) -> Result<Option<Payment>> {
     let row = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at
+                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                price_currency, price_amount, quote_rate, quoted_at
          FROM payments
          WHERE memo = ?
            AND status IN ('pending', 'underpaid')
@@ -1103,7 +1185,8 @@ pub async fn find_pending_by_memo(pool: &Db, memo: &str) -> Result<Option<Paymen
 pub async fn find_by_memo_any_status(pool: &Db, memo: &str) -> Result<Option<Payment>> {
     let row = sqlx::query(
         "SELECT id, merchant_id, destination_address, memo, amount, asset, asset_issuer, status,
-                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at
+                webhook_url, tx_hash, paid_amount, created_at, updated_at, expires_at,
+                price_currency, price_amount, quote_rate, quoted_at
          FROM payments
          WHERE memo = ?
          ORDER BY created_at DESC

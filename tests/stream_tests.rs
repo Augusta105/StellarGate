@@ -64,6 +64,7 @@ fn make_config(horizon_url: &str) -> Config {
         trustline_check_interval_secs: 3600,
         poll_max_pages_per_cycle: 50,
         payment_ttl_secs: 3600,
+        fiat_rates: Vec::new(),
         cors_allowed_origins: vec![],
         listener_mode: ListenerMode::Stream,
         webhook_allow_private_targets: true,

@@ -75,7 +75,11 @@ CREATE TABLE payments (
             paid_amount TEXT,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
             updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
-            expires_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now','+1 hour'))
+            expires_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now','+1 hour')),
+            price_currency TEXT,
+            price_amount TEXT,
+            quote_rate TEXT,
+            quoted_at TEXT
         )
 ;
 CREATE TABLE processed_transactions (

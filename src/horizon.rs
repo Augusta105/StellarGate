@@ -1963,6 +1963,10 @@ mod tests {
             created_at: "now".into(),
             updated_at: "now".into(),
             expires_at: "later".into(),
+            price_currency: None,
+            price_amount: None,
+            quote_rate: None,
+            quoted_at: None,
         }
     }
 

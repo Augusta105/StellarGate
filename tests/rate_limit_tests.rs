@@ -45,6 +45,7 @@ fn make_config(rate_limit_requests_per_sec: u32) -> Config {
         trustline_check_interval_secs: 3600,
         poll_max_pages_per_cycle: 50,
         payment_ttl_secs: 3600,
+        fiat_rates: Vec::new(),
         rate_limit_requests_per_sec,
         db_pool_max_connections: 10,
         db_busy_timeout_ms: 5000,

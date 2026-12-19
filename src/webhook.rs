@@ -820,6 +820,10 @@ mod tests {
             created_at: "2026-01-01T00:00:00".into(),
             updated_at: "2026-01-01T00:00:01".into(),
             expires_at: "2026-01-01T01:00:00".into(),
+            price_currency: None,
+            price_amount: None,
+            quote_rate: None,
+            quoted_at: None,
         };
 
         for event in &[
@@ -867,6 +871,10 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:01:00Z".into(),
             expires_at: "2026-01-01T01:00:00Z".into(),
+            price_currency: None,
+            price_amount: None,
+            quote_rate: None,
+            quoted_at: None,
         };
 
         let payload = build_payload(&payment, "payment.completed", None);
