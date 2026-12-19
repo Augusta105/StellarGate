@@ -850,7 +850,7 @@ async fn revoke_api_key(
     // succeed, locking the merchant out. RevokeKeyOutcome::LastActiveKey is
     // returned when the atomic guard fires.
     match db::revoke_api_key(&state.pool, &merchant_id, &key_id).await? {
-        db::RevokeKeyOutcome::Revoked => {
+        db::RevokeKeyOutcome::Revoked { revoked_at } => {
             tracing::warn!(
                 audit = true,
                 action = "api_key.revoke",
@@ -864,9 +864,14 @@ async fn revoke_api_key(
             );
             Ok((
                 StatusCode::OK,
-                Json(json!({ "key_id": key_id, "revoked": true })),
+                Json(json!({ "key_id": key_id, "revoked": true, "revoked_at": revoked_at })),
             ))
         }
+        // Idempotent: a retry after a network error reports the original revocation.
+        db::RevokeKeyOutcome::AlreadyRevoked { revoked_at } => Ok((
+            StatusCode::OK,
+            Json(json!({ "key_id": key_id, "revoked": true, "revoked_at": revoked_at })),
+        )),
         db::RevokeKeyOutcome::LastActiveKey => Err(AppError::conflict(
             "last_active_key",
             "cannot revoke a merchant's only active key — issue a replacement first",

@@ -904,7 +904,10 @@ history instead of paging through it to find them.
 Revoke a key. Effective immediately — the next request using it gets `401`.
 Admin only.
 
-**`200 OK`** — `{ "key_id": "…", "revoked": true }`
+**`200 OK`** — `{ "key_id": "…", "revoked": true, "revoked_at": "…" }`
+
+Revoking a key that is already revoked is idempotent: it also returns `200 OK`
+with the original `revoked_at`, so a retry after a network error is safe.
 
 > Refuses with `last_active_key` if it would revoke a merchant's **only** active
 > key. This API has no self-service recovery, so that would turn a routine

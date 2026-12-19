@@ -1868,7 +1868,7 @@ components:
 
     RevokeApiKeyResponse:
       type: object
-      required: [key_id, revoked]
+      required: [key_id, revoked, revoked_at]
       properties:
         key_id:
           type: string
@@ -1876,6 +1876,10 @@ components:
         revoked:
           type: boolean
           example: true
+        revoked_at:
+          type: string
+          format: date-time
+          description: When the key was revoked. For a repeat call, the original revocation time.
 
     PaymentStatus:
       type: string

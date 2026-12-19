@@ -461,7 +461,7 @@ async fn concurrent_last_key_revocations_leave_exactly_one_active() {
     // atomic last-key guard and return LastActiveKey.
     let successes = [&outcome_a, &outcome_b]
         .iter()
-        .filter(|o| ***o == RevokeKeyOutcome::Revoked)
+        .filter(|o| matches!(***o, RevokeKeyOutcome::Revoked { .. }))
         .count();
     let blocked = [&outcome_a, &outcome_b]
         .iter()

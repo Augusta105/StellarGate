@@ -2186,13 +2186,16 @@ pub async fn list_api_keys(pool: &Db, merchant_id: &str) -> Result<Vec<ApiKeyInf
 /// `expire_overdue` do.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RevokeKeyOutcome {
-    /// The key was revoked successfully.
-    Revoked,
+    /// The key was revoked successfully, at the given `revoked_at`.
+    Revoked { revoked_at: String },
     /// The key exists and is active, but it is the merchant's only remaining
     /// active key — revoking it would lock them out.
     LastActiveKey,
-    /// No active key with that id was found for this merchant (never existed,
-    /// wrong merchant, or already revoked).
+    /// The key exists for this merchant but was already revoked. Carries the
+    /// original revocation time so retries can be reported as idempotent.
+    AlreadyRevoked { revoked_at: String },
+    /// No key with that id exists for this merchant (never existed or wrong
+    /// merchant).
     NotFound,
 }
 
@@ -2205,8 +2208,10 @@ pub enum RevokeKeyOutcome {
 /// - [`RevokeKeyOutcome::Revoked`] if the key was revoked.
 /// - [`RevokeKeyOutcome::LastActiveKey`] if the key exists but is the only
 ///   remaining active key. The caller should issue a replacement first.
-/// - [`RevokeKeyOutcome::NotFound`] if no active key with that id exists for
-///   this merchant.
+/// - [`RevokeKeyOutcome::AlreadyRevoked`] if the key exists but was already
+///   revoked, with its original `revoked_at`.
+/// - [`RevokeKeyOutcome::NotFound`] if no key with that id exists for this
+///   merchant.
 pub async fn revoke_api_key(
     pool: &Db,
     merchant_id: &str,
@@ -2216,45 +2221,42 @@ pub async fn revoke_api_key(
     // is evaluated atomically with the UPDATE under SQLite's single-writer
     // serialisation. If it evaluates to false (only one active key left), the
     // UPDATE matches zero rows — the same outcome as when the key does not
-    // exist. We distinguish the two by checking whether the key is live at all
-    // in a second, read-only query run only when rows_affected == 0.
-    let affected = sqlx::query(
+    // exist. RETURNING yields the new `revoked_at` only when the row changed.
+    // Otherwise a second, read-only query tells the remaining cases apart.
+    let revoked: Option<Option<String>> = sqlx::query_scalar(
         "UPDATE api_keys
             SET revoked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
           WHERE id = ?
             AND merchant_id = ?
             AND revoked_at IS NULL
             AND (SELECT COUNT(*) FROM api_keys
-                  WHERE merchant_id = ? AND revoked_at IS NULL) > 1",
+                  WHERE merchant_id = ? AND revoked_at IS NULL) > 1
+          RETURNING revoked_at",
     )
     .bind(key_id)
     .bind(merchant_id)
     .bind(merchant_id)
-    .execute(pool)
-    .await?
-    .rows_affected();
-
-    if affected > 0 {
-        return Ok(RevokeKeyOutcome::Revoked);
-    }
-
-    // rows_affected == 0: either the key does not exist, or it is the last
-    // active key. Distinguish the two with a read query.
-    let is_last: bool = sqlx::query_scalar(
-        "SELECT EXISTS(
-             SELECT 1 FROM api_keys
-              WHERE id = ? AND merchant_id = ? AND revoked_at IS NULL
-         )",
-    )
-    .bind(key_id)
-    .bind(merchant_id)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await?;
 
-    if is_last {
-        Ok(RevokeKeyOutcome::LastActiveKey)
-    } else {
-        Ok(RevokeKeyOutcome::NotFound)
+    if let Some(Some(revoked_at)) = revoked {
+        return Ok(RevokeKeyOutcome::Revoked { revoked_at });
+    }
+
+    // rows_affected == 0: the key does not exist, is already revoked, or is the
+    // last active key. Distinguish them with a read query.
+    let existing: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT revoked_at FROM api_keys WHERE id = ? AND merchant_id = ?",
+    )
+    .bind(key_id)
+    .bind(merchant_id)
+    .fetch_optional(pool)
+    .await?;
+
+    match existing {
+        None => Ok(RevokeKeyOutcome::NotFound),
+        Some(None) => Ok(RevokeKeyOutcome::LastActiveKey),
+        Some(Some(revoked_at)) => Ok(RevokeKeyOutcome::AlreadyRevoked { revoked_at }),
     }
 }
 
@@ -2399,12 +2401,12 @@ mod tests {
             Some("m1".to_string())
         );
 
-        assert_eq!(
+        assert!(matches!(
             revoke_api_key(&pool, "m1", &key_id)
                 .await
                 .expect("revoking an active key should succeed"),
-            RevokeKeyOutcome::Revoked
-        );
+            RevokeKeyOutcome::Revoked { .. }
+        ));
         assert_eq!(
             find_merchant_by_key(&pool, &raw)
                 .await
@@ -2412,13 +2414,13 @@ mod tests {
             None
         );
 
-        // Revoking again reports that nothing was revoked.
-        assert_eq!(
+        // Revoking again is idempotent: it reports the original revocation.
+        assert!(matches!(
             revoke_api_key(&pool, "m1", &key_id)
                 .await
                 .expect("revoke_api_key should succeed for an existing key"),
-            RevokeKeyOutcome::NotFound
-        );
+            RevokeKeyOutcome::AlreadyRevoked { .. }
+        ));
     }
 
     /// Generated keys must be unique and carry full entropy.
