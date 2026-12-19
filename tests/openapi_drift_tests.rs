@@ -91,10 +91,12 @@ const ROUTER_ROUTES: &[(&str, &str, bool)] = &[
     ("post", "/v1/payments", false),
     ("get", "/v1/payments/{id}", false),
     ("get", "/v1/payments/summary", false),
+    ("get", "/v1/assets", false),
     ("get", "/payments", false),
     ("post", "/payments", false),
     ("get", "/payments/{id}", false),
     ("get", "/payments/summary", false),
+    ("get", "/assets", false),
     ("get", "/health", true),
     ("get", "/dashboard/{*path}", true),
 ];

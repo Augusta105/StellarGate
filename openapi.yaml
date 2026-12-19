@@ -1384,7 +1384,7 @@ paths:
                     type: string
                     example: Test SDF Network ; September 2015
 
-  /assets:
+  /v1/assets:
     get:
       operationId: listAssets
       summary: List accepted assets
@@ -1395,6 +1395,47 @@ paths:
       responses:
         "200":
           description: Array of accepted assets
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [code, issuer]
+                  properties:
+                    code:
+                      type: string
+                      description: Asset code (e.g. XLM, USDC)
+                      example: USDC
+                    issuer:
+                      type: string
+                      nullable: true
+                      description: >-
+                        Stellar account ID of the asset issuer, or null for XLM
+                        (which has no issuer).
+                      example: "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"
+              example:
+                - code: XLM
+                  issuer: null
+                - code: USDC
+                  issuer: "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"
+
+  /assets:
+    get:
+      operationId: listAssetsLegacy
+      summary: List accepted assets (deprecated)
+      description: Deprecated alias of `GET /v1/assets`.
+      deprecated: true
+      responses:
+        "200":
+          description: Array of accepted assets
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+            Deprecation:
+              $ref: "#/components/headers/Deprecation"
+            Link:
+              $ref: "#/components/headers/Link"
           content:
             application/json:
               schema:
