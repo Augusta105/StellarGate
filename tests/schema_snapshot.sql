@@ -39,7 +39,8 @@ CREATE TABLE api_keys (
             scope TEXT NOT NULL DEFAULT 'write' CHECK (scope IN ('read', 'write')),
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
             last_used_at TEXT,
-            revoked_at TEXT
+            revoked_at TEXT,
+            expires_at TEXT
         )
 ;
 CREATE TABLE idempotency_keys (
@@ -62,6 +63,15 @@ CREATE TABLE merchants (
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
         )
 ;
+CREATE TABLE payment_alternatives (
+            payment_id TEXT NOT NULL,
+            asset TEXT NOT NULL,
+            asset_issuer TEXT,
+            amount TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            PRIMARY KEY (payment_id, asset, asset_issuer)
+        )
+;
 CREATE TABLE payments (
             id TEXT PRIMARY KEY,
             merchant_id TEXT NOT NULL DEFAULT 'anonymous' REFERENCES merchants(id) ON DELETE CASCADE,
@@ -76,7 +86,11 @@ CREATE TABLE payments (
             paid_amount TEXT,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
             updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
-            expires_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now','+1 hour'))
+            expires_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now','+1 hour')),
+            price_currency TEXT,
+            price_amount TEXT,
+            quote_rate TEXT,
+            quoted_at TEXT
         )
 ;
 CREATE TABLE processed_transactions (
@@ -114,7 +128,9 @@ CREATE TRIGGER trg_api_keys_keep_one_active
          WHEN OLD.revoked_at IS NULL
           AND NEW.revoked_at IS NOT NULL
           AND (SELECT COUNT(*) FROM api_keys
-                WHERE merchant_id = OLD.merchant_id AND revoked_at IS NULL) <= 1
+                WHERE merchant_id = OLD.merchant_id AND revoked_at IS NULL
+                  AND (expires_at IS NULL
+                       OR expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now'))) <= 1
          BEGIN
              SELECT RAISE(ABORT, 'last_active_key');
          END

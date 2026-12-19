@@ -35,6 +35,7 @@ pub async fn sweep_once(state: &Arc<AppState>) -> anyhow::Result<usize> {
         let n = expired.len();
         for payment in &expired {
             info!(payment_id = %payment.id, "payment intent expired");
+            crate::payment_events::publish(&payment.id);
             // Issue #995: if the intent has a non-zero paid_amount, signal that
             // funds need refunding via the `delta` field so receivers don't
             // silently ignore partial funds that need to be returned.
@@ -125,6 +126,7 @@ pub(crate) mod tests {
             trustline_check_interval_secs: 3600,
             poll_max_pages_per_cycle: 50,
             payment_ttl_secs: 3600,
+            fiat_rates: Vec::new(),
             rate_limit_requests_per_sec: 1000,
             db_pool_max_connections: 5,
             max_active_api_keys_per_merchant: 10,
@@ -134,6 +136,7 @@ pub(crate) mod tests {
             // Allow loopback targets so tests can dispatch to a wiremock server.
             webhook_allow_private_targets: webhook_url_allowed,
             admin_provisioning_secret: String::new(),
+            admin_tokens: Vec::new(),
             metrics_token: String::new(),
             request_timeout_secs: 30,
             stream_idle_timeout_secs: 30,

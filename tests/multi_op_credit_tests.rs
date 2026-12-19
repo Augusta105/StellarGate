@@ -101,6 +101,7 @@ fn make_state(pool: db::Db, webhook_url: Option<String>) -> Arc<AppState> {
             trustline_check_interval_secs: 3600,
             poll_max_pages_per_cycle: 50,
             payment_ttl_secs: 3600,
+            fiat_rates: Vec::new(),
             rate_limit_requests_per_sec: 10000,
             db_pool_max_connections: 5,
             max_active_api_keys_per_merchant: 10,

@@ -43,6 +43,7 @@ fn make_config() -> Config {
         trustline_check_interval_secs: 3600,
         poll_max_pages_per_cycle: 50,
         payment_ttl_secs: 3600,
+        fiat_rates: Vec::new(),
         /* High enough that these tests never trip the limiter; dedicated
         rate-limit coverage lives in tests/rate_limit_tests.rs. */
         rate_limit_requests_per_sec: 1000,
@@ -53,6 +54,7 @@ fn make_config() -> Config {
         listener_mode: ListenerMode::Poll,
         webhook_allow_private_targets: false,
         admin_provisioning_secret: TEST_ADMIN_SECRET.into(),
+        admin_tokens: Vec::new(),
         metrics_token: TEST_METRICS_TOKEN.into(),
         request_timeout_secs: 30,
         stream_idle_timeout_secs: 30,

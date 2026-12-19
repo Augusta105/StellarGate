@@ -547,6 +547,7 @@ until it finished; a backlog drains over several cycles instead.
 | Variable | Description | Default |
 |---|---|---|
 | `ADMIN_PROVISIONING_SECRET` | Required via `X-Admin-Secret` to call `POST /merchants`. Unset disables provisioning entirely (always `401`). | _(unset — disabled)_ |
+| `ADMIN_TOKENS` | Per-operator admin credentials as `name:<sha256-hex>[,…]`. An operator sends their token via `X-Admin-Secret`, and audit logs record their `name` as `actor`. Store `printf %s "$TOKEN" \| sha256sum`, not the token. Remove an entry and restart to revoke that operator. Can be used alongside `ADMIN_PROVISIONING_SECRET`, which is audited as `admin`. | _(unset — none)_ |
 | `METRICS_TOKEN` | Required via `Authorization: Bearer <token>` to call `GET /metrics`. Unset disables scraping entirely (always `401`) — the endpoint exposes auth outcome counters and webhook delivery volume, so it must not be reachable anonymously by default (issue #250). | _(unset — disabled)_ |
 | `CORS_ALLOWED_ORIGINS` | Comma-separated origins, each in the browser `Origin` form `scheme://host[:port]` (e.g. `https://app.example.com`). A single trailing `/` is accepted. Paths, query strings, fragments, credentials, scheme-less hosts and `*` abort boot, naming the bad entry (issue #970). **Required** on `public`; omitting on testnet falls back to permissive with a warning. | _(unset)_ |
 | `RATE_LIMIT_REQUESTS_PER_SEC` | Base per-IP limit. Write routes get this rate; read-only routes get 5×. Must be `> 0` — boot fails otherwise; there is no "disabled" value. | `10` |
@@ -905,7 +906,10 @@ history instead of paging through it to find them.
 Revoke a key. Effective immediately — the next request using it gets `401`.
 Admin only.
 
-**`200 OK`** — `{ "key_id": "…", "revoked": true }`
+**`200 OK`** — `{ "key_id": "…", "revoked": true, "revoked_at": "…" }`
+
+Revoking a key that is already revoked is idempotent: it also returns `200 OK`
+with the original `revoked_at`, so a retry after a network error is safe.
 
 > Refuses with `last_active_key` if it would revoke a merchant's **only** active
 > key. This API has no self-service recovery, so that would turn a routine
@@ -1040,12 +1044,13 @@ browser history, so treat anything on that response as effectively public.
 
 ### `GET /payments`
 
-List the authenticated merchant's payments, newest first. Supports **cursor**
+List the authenticated merchant's payments, newest first by default. Supports **cursor**
 (recommended) and **offset** (legacy) pagination.
 
 | Param | Description | Default |
 |---|---|---|
 | `status` | Filter by `pending`, `completed`, `underpaid`, or `expired` | all |
+| `order` | `desc` (newest first) or `asc` (oldest first, e.g. for walking forward from a checkpoint). Any other value: `400 invalid_order`. | `desc` |
 | `limit` | Page size, 1–100. Outside that range: `400 invalid_limit`. | `20` |
 | `cursor` | Keyset cursor from a previous `next_cursor`. Mutually exclusive with `offset`. | — |
 | `offset` | Rows to skip (legacy; prefer `cursor`). Capped at `10000` — above that, `400 invalid_offset`. Mutually exclusive with `cursor`. | `0` |
@@ -1397,6 +1402,10 @@ When a payment reaches a terminal state, StellarGate POSTs a signed JSON event t
 | `payment.expired` | TTL elapsed with no payment |
 | `payment.unexpected` | Payment received after intent is already `completed` or `expired` (`delta` = the unexpected amount the merchant must refund) |
 
+Receivers should also accept unrecognized event names and safely ignore them
+after verifying the signature. This lets integrations tolerate future event
+types without treating a valid delivery as malformed.
+
 ### Payload detail
 
 `WEBHOOK_PAYLOAD_DETAIL` controls how much the body carries. HMAC signing
@@ -1514,6 +1523,23 @@ def verify(raw_body: bytes, headers, secret: str, tolerance: int = 300) -> bool:
     return hmac.compare_digest(expected, headers.get("X-StellarGate-Signature", ""))
 ```
 
+### Runnable receiver examples
+
+The examples use only each language's standard library, listen on
+`127.0.0.1:8080`, verify the exact raw request body before parsing JSON, and
+read the signing key from `WEBHOOK_SECRET`. Run one from the repository root:
+
+```sh
+WEBHOOK_SECRET='your-webhook-secret' node examples/webhook-receivers/node.mjs
+WEBHOOK_SECRET='your-webhook-secret' python3 examples/webhook-receivers/python.py
+WEBHOOK_SECRET='your-webhook-secret' go run examples/webhook-receivers/go.go
+```
+
+Configure the payment's webhook URL to a publicly reachable HTTPS endpoint
+that forwards to the receiver. Each sample logs the authenticated event and
+payment ID; replace that handler with idempotent application logic before
+using it to fulfill orders.
+
 ### Delivery Guarantees
 
 Delivery is **at-least-once**. A receiver may see the same event more than once — after an inline retry, a redrive, or a manual redelivery — so handlers must be idempotent. Key on `payment_id` plus `event`.
@@ -1622,7 +1648,7 @@ select on the `audit` field.
 |---|---|
 | `audit` | Always `true`. The marker field to select on. |
 | `action` | What happened, as `resource.verb` — see the table below. |
-| `actor` | `"merchant"` (acting via their API key) or `"admin"` (acting via `X-Admin-Secret`). |
+| `actor` | `"merchant"` (acting via their API key), the operator's `ADMIN_TOKENS` name (acting via `X-Admin-Secret`), or `"admin"` for the shared `ADMIN_PROVISIONING_SECRET`. |
 | `merchant_id` | The merchant that owns the credential used, or (for `merchant.provision`) the merchant just created. |
 | `source_ip` | The same attributed client IP used for rate limiting and auth logs — see "Client IP attribution" above. |
 | `request_id` | The request's `X-Request-Id`, so an audit event can be correlated with the access log line and response header for the same request. |

@@ -79,6 +79,30 @@ pub fn is_valid_amount(input: &str) -> bool {
     parse_stroops(input).is_some()
 }
 
+/// Convert a fiat `price` into an asset amount at `rate` (fiat per one unit of
+/// the asset), returning the asset amount in stroops.
+///
+/// The result is rounded **up** to the next stroop: a quote must never
+/// undercharge the fiat value it was priced at. All arithmetic is integer, so
+/// no binary floating point touches the amount. Returns `None` for malformed or
+/// non-positive inputs, or if the result does not fit in `i64`.
+///
+/// ```
+/// use stellargate::money::fiat_to_asset_stroops;
+/// // 10 USD at 0.12 USD per XLM is 83.3333333… XLM, rounded up.
+/// assert_eq!(fiat_to_asset_stroops("10.00", "0.12"), Some(833_333_334));
+/// // 1 unit at rate 1 is exactly 1 unit.
+/// assert_eq!(fiat_to_asset_stroops("1", "1"), Some(10_000_000));
+/// ```
+pub fn fiat_to_asset_stroops(price: &str, rate: &str) -> Option<i64> {
+    let price = parse_stroops(price)? as i128;
+    let rate = parse_stroops(rate)? as i128;
+    let scaled = price.checked_mul(STROOPS_PER_UNIT as i128)?;
+    // Ceiling division: (scaled + rate - 1) / rate, with rate > 0 guaranteed.
+    let stroops = (scaled.checked_add(rate - 1)?) / rate;
+    i64::try_from(stroops).ok()
+}
+
 /// Format a stroop count as a minimal-decimal Stellar amount string.
 ///
 /// Trailing fractional zeros are stripped so the result is compact:

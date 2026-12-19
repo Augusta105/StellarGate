@@ -75,6 +75,7 @@ async fn make_state(horizon_url: String) -> Arc<AppState> {
             trustline_check_interval_secs: 3600,
             poll_max_pages_per_cycle: 25,
             payment_ttl_secs: 3600,
+            fiat_rates: Vec::new(),
             rate_limit_requests_per_sec: 10000,
             db_pool_max_connections: 5,
             max_active_api_keys_per_merchant: 10,

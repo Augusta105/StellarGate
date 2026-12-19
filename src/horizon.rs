@@ -58,7 +58,7 @@ use crate::{AppState, db, money, webhook};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
@@ -75,6 +75,13 @@ const STREAM_CURSOR_KEY: &str = "horizon_stream_cursor";
 
 /// How many payment records to request per Horizon page while catching up.
 const PAGE_LIMIT: u32 = 200;
+
+/// Largest amount of not-yet-terminated SSE data the stream listener will hold.
+/// Horizon payment events are a few KB, so 1 MiB is generous. An upstream that
+/// never sends a blank line (a proxy's HTML error page, a hostile URL) would
+/// otherwise grow the buffer without bound until the process is OOM-killed
+/// (issue #1176).
+const MAX_STREAM_BUFFER_BYTES: usize = 1024 * 1024;
 
 /// A single payment operation as returned by Horizon, with the embedded
 /// transaction (requested via `join=transactions`) so we can read its memo.
@@ -1304,9 +1311,42 @@ async fn reconcile_overdue_intent(
 async fn reconcile_active_payment(
     state: &Arc<AppState>,
     hp: &HorizonPayment,
-    payment: db::Payment,
+    mut payment: db::Payment,
 ) -> anyhow::Result<bool> {
     let hp_hash = hp.transaction_hash.as_deref().unwrap_or("");
+
+    /* A multi-asset intent (issue #1204) settles on the first accepted pair this
+    payment matches. Until something is received it is not priced yet, so the
+    matched pair is locked into the intent before anything is recorded. Every
+    later payment is then judged against that one asset and amount, which is
+    what keeps the overpay/underpay rules below unchanged. */
+    if payment.paid_amount.is_none() {
+        let pairs = db::accepted_pairs(&state.pool, &payment).await?;
+        let matched = pairs.iter().find(|pair| {
+            verify(&payment.with_pair(pair), hp, &state.config.accepted_assets, 0).is_some()
+        });
+        let Some(pair) = matched.cloned() else {
+            return Ok(false);
+        };
+        if pair != payment.current_pair() {
+            if db::lock_intent_pair(&state.pool, &payment.id, &pair).await? {
+                payment = payment.with_pair(&pair);
+            } else {
+                /* Lost the race: a concurrent reconciler priced the intent
+                first. Continue against the intent as it now stands, so a
+                payment in a different asset is ignored, and a late one is
+                reported as post-terminal. */
+                let current = db::get_payment(&state.pool, &payment.id)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("payment {} vanished", payment.id))?;
+                if !matches!(current.status.as_str(), "pending" | "underpaid") {
+                    reconcile_post_terminal_payment(state, hp, &current).await?;
+                    return Ok(false);
+                }
+                payment = current;
+            }
+        }
+    }
 
     /* Cumulative amount already received for this intent — 0 for a fresh
     `pending` payment, non-zero for an `underpaid` one topping up. */
@@ -1427,10 +1467,16 @@ async fn reconcile_post_terminal_payment(
     /* Verify asset and amount match the intent before treating this as a
     meaningful post-terminal payment. An unrelated transaction to the same
     address with a colliding memo should not fire a webhook. */
-    let matched = match matches_intent(payment, hp) {
-        Some(m) => m,
-        None => return Ok(()),
+    /* Any pair the intent accepted counts (issue #1204): a payment in another
+    accepted asset after the intent settled is just as unexpected. */
+    let pairs = db::accepted_pairs(&state.pool, payment).await?;
+    let Some((priced, matched)) = pairs.iter().find_map(|pair| {
+        let priced = payment.with_pair(pair);
+        matches_intent(&priced, hp).map(|m| (priced, m))
+    }) else {
+        return Ok(());
     };
+    let payment = &priced;
 
     /* Record idempotently so a re-seen transaction fires no duplicate webhook.
     If this hash+operation_index is already present the payment was already
@@ -1503,6 +1549,7 @@ async fn settle(
         ?settlement_latency_secs,
         "payment settled"
     );
+    crate::payment_events::publish(&payment.id);
 
     // Reflect the new state in the copy we hand to the webhook.
     let mut settled = payment.clone();
@@ -1742,8 +1789,10 @@ pub async fn run_stream_listener(
     let max_backoff = Duration::from_secs(30);
     let mut backoff = base_backoff;
     let mut cursor = stream_starting_cursor(&state).await;
+    let mut checkpoint = CursorCheckpoint::new(&cursor);
     let idle_timeout = Duration::from_secs(state.config.stream_idle_timeout_secs);
     let mut first_connection = true;
+    let mut cursor_rejects = CursorRejectTracker::default();
 
     loop {
         if !first_connection {
@@ -1757,17 +1806,52 @@ pub async fn run_stream_listener(
         first_connection = false;
 
         let cursor_before = cursor.clone();
-        tokio::select! {
-            result = stream_once(&state, &client, &mut cursor, idle_timeout) => {
+        let mut cursor_rejected = false;
+        let shutdown_requested = tokio::select! {
+            result = stream_once(&state, &client, &mut cursor, &mut checkpoint, idle_timeout) => {
                 match result {
                     Ok(()) => debug!("Horizon stream closed by server; reconnecting"),
-                    Err(e) => warn!(error = %e, "Horizon stream dropped; reconnecting"),
+                    Err(e) => {
+                        cursor_rejected = is_cursor_rejection(&e);
+                        warn!(error = %e, "Horizon stream dropped; reconnecting");
+                    }
                 }
+                false
             }
             _ = shutdown.changed() => {
                 info!("Horizon stream listener shutting down");
-                return TaskExit::ShutdownRequested;
+                true
             }
+        };
+
+        /* Persist whatever progress the batched checkpoint is still holding,
+        so a clean stop or reconnect never loses more than the in-memory
+        cursor already covers. */
+        checkpoint.flush(&state, &cursor).await;
+        if shutdown_requested {
+            return TaskExit::ShutdownRequested;
+        }
+
+        /* Issue #1177: a cursor Horizon keeps rejecting with a 4xx (outside its
+        history, or from another network) would otherwise be retried forever.
+        After the same threshold the poller uses, re-baseline the stream. */
+        if cursor_rejected {
+            if cursor_rejects.observe(Some(cursor.clone())) {
+                state.horizon_metrics.record_repeated_cursor_4xx();
+                let rejected = std::mem::take(&mut cursor);
+                cursor = stream_fallback_cursor(&state, &rejected).await;
+                warn!(
+                    rejected_cursor = %rejected,
+                    fallback_cursor = %cursor,
+                    threshold = REPEATED_CURSOR_4XX_THRESHOLD,
+                    "Horizon repeatedly rejected the stream cursor with a 4xx; \
+                     re-baselining the stream"
+                );
+                checkpoint.flush(&state, &cursor).await;
+                cursor_rejects.reset();
+            }
+        } else {
+            cursor_rejects.reset();
         }
 
         if cursor != cursor_before {
@@ -1815,9 +1899,83 @@ async fn stream_starting_cursor(state: &Arc<AppState>) -> String {
     "now".to_string()
 }
 
+/// Whether a stream failure is Horizon rejecting the cursor itself: a non-rate-
+/// limit 4xx. A `429`/`503` is back-off, not a bad cursor, and any other error
+/// (network drop, idle timeout) says nothing about the cursor.
+fn is_cursor_rejection(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<HorizonHttpError>()
+        .is_some_and(|he| he.status.is_client_error() && !he.is_rate_limited())
+}
+
+/// Pick the cursor to re-baseline the stream on after `rejected` repeatedly
+/// failed (issue #1177): the poller's cursor when it is a different position,
+/// otherwise the live edge (`"now"`).
+async fn stream_fallback_cursor(state: &Arc<AppState>, rejected: &str) -> String {
+    match db::get_state(&state.pool, PAYMENT_CURSOR_KEY).await {
+        Ok(Some(cursor)) if cursor != rejected => return cursor,
+        Ok(_) => {}
+        Err(e) => warn!(error = %e, "could not read poller cursor for stream fallback"),
+    }
+    "now".to_string()
+}
+
+/// How many events may be processed before the stream cursor is written to the
+/// DB. Writes are batched so a catch-up replay does not compete with settlement
+/// for SQLite's single writer.
+const STREAM_CURSOR_CHECKPOINT_EVENTS: u32 = 100;
+/// The longest the persisted stream cursor may lag the in-memory one while
+/// events are arriving.
+const STREAM_CURSOR_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Tracks the cursor last written to the DB so the stream persists it in
+/// batches rather than once per event. Re-processing the few events after a
+/// crash is harmless thanks to `processed_transactions`.
+struct CursorCheckpoint {
+    saved: String,
+    events_since_save: u32,
+    last_save: Instant,
+}
+
+impl CursorCheckpoint {
+    fn new(starting: &str) -> Self {
+        Self {
+            saved: starting.to_string(),
+            events_since_save: 0,
+            last_save: Instant::now(),
+        }
+    }
+
+    /// Note one processed event, persisting `cursor` if the batch is full or
+    /// the interval has elapsed.
+    async fn record_event(&mut self, state: &Arc<AppState>, cursor: &str) {
+        self.events_since_save += 1;
+        if self.events_since_save >= STREAM_CURSOR_CHECKPOINT_EVENTS
+            || self.last_save.elapsed() >= STREAM_CURSOR_CHECKPOINT_INTERVAL
+        {
+            self.flush(state, cursor).await;
+        }
+    }
+
+    /// Persist `cursor` if it differs from the last saved value. A write failure
+    /// is logged and tolerated: the in-memory cursor still covers reconnects
+    /// within this process, and the poller remains the backstop across restarts.
+    async fn flush(&mut self, state: &Arc<AppState>, cursor: &str) {
+        if cursor == self.saved {
+            return;
+        }
+        match db::set_state(&state.pool, STREAM_CURSOR_KEY, cursor).await {
+            Ok(()) => self.saved = cursor.to_string(),
+            Err(e) => warn!(error = %e, "failed to persist stream cursor"),
+        }
+        self.events_since_save = 0;
+        self.last_save = Instant::now();
+    }
+}
+
 /// Open one SSE connection and process events until the stream ends, errors,
 /// or goes `idle_timeout` without delivering a single byte. Advances `cursor`
-/// to the latest event `id` so a reconnect resumes cleanly.
+/// to the latest event `id` so a reconnect resumes cleanly; the DB copy is
+/// written through `checkpoint`.
 ///
 /// The dedicated stream client (built by [`run_stream_listener`]) carries no
 /// overall request timeout — the connection is meant to live indefinitely —
@@ -1833,6 +1991,7 @@ async fn stream_once(
     state: &Arc<AppState>,
     client: &reqwest::Client,
     cursor: &mut String,
+    checkpoint: &mut CursorCheckpoint,
     idle_timeout: Duration,
 ) -> anyhow::Result<()> {
     let url = payments_url(
@@ -1848,8 +2007,42 @@ async fn stream_once(
         .get(url)
         .header("Accept", "text/event-stream")
         .send()
-        .await?
-        .error_for_status()?;
+        .await?;
+
+    /* A non-2xx is a typed HorizonHttpError (as in fetch_recent_payments), so
+    the listener can tell a rejected cursor (issue #1177) from a dropped
+    connection. */
+    let status = resp.status();
+    if !status.is_success() {
+        let retry_after = parse_retry_after(resp.headers());
+        let body = resp.text().await.unwrap_or_default();
+        return Err(HorizonHttpError {
+            status,
+            retry_after,
+            body,
+        }
+        .into());
+    }
+
+    /* Refuse a non-SSE body (e.g. an HTML error page served with 200) before
+    reading it as an event stream. */
+    let is_sse = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("text/event-stream")
+        });
+    if !is_sse {
+        return Err(anyhow::anyhow!(
+            "Horizon stream responded without Content-Type text/event-stream; \
+             treating the connection as failed"
+        ));
+    }
 
     let mut stream = resp.bytes_stream();
     /* Accumulate raw bytes (not lossily-decoded str) so multibyte characters
@@ -1875,6 +2068,17 @@ async fn stream_once(
             let block: Vec<u8> = buf.drain(..end).collect();
             let text = String::from_utf8_lossy(&block);
             handle_stream_event(state, &text, cursor).await;
+            checkpoint.record_event(state, cursor).await;
+        }
+
+        /* Only an unterminated partial event can remain here. If it has grown
+        past the cap, the upstream is not framing events as SSE; drop the
+        connection so the caller reconnects with backoff. */
+        if buf.len() > MAX_STREAM_BUFFER_BYTES {
+            return Err(anyhow::anyhow!(
+                "Horizon stream buffered more than {MAX_STREAM_BUFFER_BYTES} bytes \
+                 without an event terminator; dropping the connection"
+            ));
         }
     }
 
@@ -1900,18 +2104,12 @@ fn find_event_end(buf: &[u8]) -> Option<usize> {
 async fn handle_stream_event(state: &Arc<AppState>, block: &str, cursor: &mut String) {
     let ev = parse_sse_block(block);
 
-    /* Advance the reconnect cursor as soon as we learn a newer event id, and
-    persist it so a restart resumes here rather than re-baselining at the live
-    edge (issue #228). Stored under the stream's own key so it never fights
-    with the poller's cursor. A write failure is logged and tolerated: the
-    in-memory cursor still covers reconnects within this process, and the
-    poller remains the backstop across restarts. */
+    /* Advance the reconnect cursor as soon as we learn a newer event id. It is
+    persisted in batches by `CursorCheckpoint` so a restart resumes near here
+    rather than re-baselining at the live edge (issue #228). */
     if let Some(id) = ev.id
         && id != *cursor
     {
-        if let Err(e) = db::set_state(&state.pool, STREAM_CURSOR_KEY, &id).await {
-            warn!(error = %e, "failed to persist stream cursor");
-        }
         *cursor = id;
     }
 
@@ -1963,6 +2161,10 @@ mod tests {
             created_at: "now".into(),
             updated_at: "now".into(),
             expires_at: "later".into(),
+            price_currency: None,
+            price_amount: None,
+            quote_rate: None,
+            quoted_at: None,
         }
     }
 
@@ -2525,6 +2727,64 @@ mod tests {
 
         shutdown_tx.send(true).unwrap();
         poller.await.unwrap();
+    }
+
+    /// Issue #1177: Horizon answers 400 for the stream's persisted cursor. After
+    /// three such failures at one position, the stream re-baselines on the
+    /// poller's cursor, persists it, and reconnects there instead of retrying
+    /// the rejected cursor forever.
+    #[tokio::test]
+    async fn stream_rebaselines_after_repeated_cursor_4xx() {
+        use wiremock::matchers::{method, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(query_param("cursor", "stale"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("cursor too old"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(query_param("cursor", "100"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let mut cfg = crate::expiry::tests::test_config(true);
+        cfg.horizon_url = server.uri();
+        let state = Arc::new(crate::expiry::tests::memory_state(cfg).await);
+        db::set_state(&state.pool, STREAM_CURSOR_KEY, "stale")
+            .await
+            .unwrap();
+        db::set_state(&state.pool, PAYMENT_CURSOR_KEY, "100")
+            .await
+            .unwrap();
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let listener = tokio::spawn(run_stream_listener(state.clone(), shutdown_rx));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let saved = db::get_state(&state.pool, STREAM_CURSOR_KEY)
+                .await
+                .unwrap();
+            if saved.as_deref() == Some("100") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "stream never re-baselined off the rejected cursor (saved: {saved:?})"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            state.horizon_metrics.repeated_cursor_4xx(),
+            1,
+            "one repeated-cursor incident"
+        );
+
+        shutdown_tx.send(true).unwrap();
+        listener.await.unwrap();
     }
 
     #[test]

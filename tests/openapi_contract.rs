@@ -66,6 +66,7 @@ fn make_config() -> Config {
         trustline_check_interval_secs: 3600,
         poll_max_pages_per_cycle: 50,
         payment_ttl_secs: 3600,
+        fiat_rates: Vec::new(),
         rate_limit_requests_per_sec: 1000,
         db_pool_max_connections: 10,
         max_active_api_keys_per_merchant: 10,
@@ -307,12 +308,14 @@ async fn openapi_documents_exactly_the_intended_paths() {
         "/v1/merchants/{id}/keys/{key_id}",
         "/v1/payments",
         "/v1/payments/{id}",
+        "/v1/payments/{id}/transactions",
         "/v1/payments/{id}/webhooks",
         "/v1/payments/{id}/webhooks/{delivery_id}/redeliver",
         // Deprecated unprefixed twins.
         "/network",
         "/payments",
         "/payments/{id}",
+        "/payments/{id}/transactions",
         "/payments/{id}/webhooks",
         "/payments/{id}/webhooks/{delivery_id}/redeliver",
     ]
