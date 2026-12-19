@@ -2330,9 +2330,9 @@ import { sortPayments } from "./sort.js";
     if (!select) return;
     fetch("/v1/assets", { headers: { Accept: "application/json" } })
       .then(function (res) { if (!res.ok) throw new Error("asset list unavailable"); return res.json(); })
-      .then(function (assets) {
+      .then(function (body) {
         clear(select);
-        (assets || []).forEach(function (asset) {
+        ((body && body.assets) || []).forEach(function (asset) {
           var option = document.createElement("option");
           option.value = asset.code;
           option.textContent = asset.issuer ? asset.code + " (" + asset.issuer.slice(0, 6) + "…)" : asset.code + " (native)";

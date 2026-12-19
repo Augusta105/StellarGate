@@ -1470,7 +1470,7 @@ async fn list_assets(State(state): State<Arc<AppState>>) -> Json<Value> {
             })
         })
         .collect();
-    Json(json!(assets))
+    Json(json!({ "assets": assets, "network": state.config.network }))
 }
 
 async fn dashboard_i18n(headers: HeaderMap) -> Response {
@@ -2141,7 +2141,8 @@ mod tests {
         res.assert_status_ok();
 
         let body: serde_json::Value = res.json();
-        let arr = body.as_array().expect("/v1/assets must return a JSON array");
+        assert_eq!(body["network"], "testnet");
+        let arr = body["assets"].as_array().expect("/v1/assets must return an assets array");
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[0]["code"], "XLM");
         assert!(arr[0]["issuer"].is_null());
