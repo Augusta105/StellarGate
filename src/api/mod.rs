@@ -1447,24 +1447,37 @@ async fn ready(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 }
 
 /// Probe Horizon with a hard 3-second timeout.
-/// Returns Ok(()) when reachable (any non-5xx response), or an error string.
+/// Returns Ok(()) only when the root answers 2xx with a JSON body whose
+/// `network_passphrase` matches `STELLAR_NETWORK`. Anything else (a 404 from a
+/// mistyped URL, a captive portal, an auth-walled proxy, another web server)
+/// means the poller would fail, so the pod must not report ready.
 async fn check_horizon_ready(state: &Arc<AppState>) -> Result<(), String> {
     let url = state.config.horizon_url.trim_end_matches('/').to_string();
-    let result = tokio::time::timeout(
-        Duration::from_millis(3_000),
-        state
+    let probe = async {
+        let resp = state
             .http
             .get(&url)
             .header("Accept", "application/json")
-            .send(),
-    )
-    .await;
-    match result {
-        Ok(Ok(resp)) if resp.status().as_u16() < 500 => Ok(()),
-        Ok(Ok(resp)) => Err(format!("Horizon returned {}", resp.status())),
-        Ok(Err(e)) => Err(format!("Horizon unreachable: {e}")),
-        Err(_) => Err("Horizon health check timed out".to_string()),
-    }
+            .send()
+            .await
+            .map_err(|e| format!("Horizon unreachable: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("Horizon returned {status}"));
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|_| "Horizon root did not return JSON".to_string())?;
+        match body.get("network_passphrase").and_then(Value::as_str) {
+            Some(p) if p == network_passphrase(&state.config.network) => Ok(()),
+            Some(_) => Err("Horizon network_passphrase does not match STELLAR_NETWORK".to_string()),
+            None => Err("STELLAR_HORIZON_URL is not a Horizon server".to_string()),
+        }
+    };
+    tokio::time::timeout(Duration::from_millis(3_000), probe)
+        .await
+        .unwrap_or_else(|_| Err("Horizon health check timed out".to_string()))
 }
 
 /// `GET /metrics` — Prometheus-compatible plain-text metrics snapshot.
@@ -1567,12 +1580,16 @@ fn dashboard_asset(body: &'static str, content_type: &'static str, req: &HeaderM
     resp
 }
 
-async fn network_info(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let passphrase = if state.config.network == "public" {
+fn network_passphrase(network: &str) -> &'static str {
+    if network == "public" {
         "Public Global Stellar Network ; September 2015"
     } else {
         "Test SDF Network ; September 2015"
-    };
+    }
+}
+
+async fn network_info(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let passphrase = network_passphrase(&state.config.network);
     Json(json!({ "network": state.config.network, "network_passphrase": passphrase }))
 }
 

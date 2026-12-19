@@ -1408,6 +1408,8 @@ Every on-chain payment matched by memo, destination, and asset resolves as follo
 
 - Only a **single** top-up is tracked per underpaid intent. If more is needed, the payer should send the full remaining `delta` in one transaction.
 - Once an intent is `completed`, further payments to the same address and memo fire a `payment.unexpected` webhook so the merchant can refund them, but the intent's `completed` status is not changed.
+- **Soroban / Stellar Asset Contract transfers are not detected (#1182).** Since Protocol 20, a payment can also be an `invoke_host_function` operation calling the SAC `transfer` function (the only way smart wallets with passkey or contract accounts can pay). Horizon reports these as `invoke_host_function` with `asset_balance_changes`, not as `payment`. The poller and stream only settle `payment`, `path_payment_strict_send` and `path_payment_strict_receive` operations, so a SAC transfer to the gateway never settles an intent and never fires `payment.unexpected`. Such a payment must be re-sent as a classic `payment` to settle. Reading `asset_balance_changes` is not implemented because a SAC transfer carries no memo argument of its own, so matching it would rely on the transaction memo alone, which smart-wallet transactions often omit. This needs a decision on memo handling before it is built.
+- **Claimable balances are not settled (#1181).** Some wallets and exchanges pay by `create_claimable_balance` with the gateway as claimant, not by `payment`. These never settle an intent and fire no webhook, because a claimable balance carries no memo and cannot be matched to one. Instead, the gateway counts unclaimed claimable balances naming it as claimant on each trustline check and exposes the count as `stellargate_horizon_unclaimed_claimable_balances`, with a warning in the logs. Alert on that gauge. Each such balance must be claimed or refunded by the operator; the gateway does not claim them.
 
 ---
 
@@ -1625,6 +1627,7 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 | `stellargate_horizon_stream_reconnects_total` | counter | Times the Horizon SSE listener reconnected after idle or transport failure |
 | `stellargate_horizon_repeated_cursor_4xx_total` | counter | Cursor incidents that reached three consecutive non-rate-limit Horizon 4xx responses |
 | `stellargate_horizon_records_skipped_total` | counter | Horizon payment records the reconciler refused to credit, by `reason` |
+| `stellargate_horizon_unclaimed_claimable_balances` | gauge | Unclaimed claimable balances naming the gateway as claimant (see the claimable-balance limitation in the payment section) |
 | `stellargate_payment_settlement_latency_seconds` | histogram | Time from payment creation to a settlement outcome |
 | `stellargate_db_pool_connections` | gauge | SQLite connection pool size, labelled by `state` (`idle`, `in_use`) |
 | `stellargate_db_pool_max_connections` | gauge | Configured maximum pool size |

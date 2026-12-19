@@ -507,10 +507,43 @@ pub struct HorizonHttpError {
     body: String,
 }
 
+/// Longest response body echoed into an error message. Horizon or a proxy in
+/// front of it may return a multi-kilobyte HTML page on every failed poll.
+const MAX_ERROR_BODY_BYTES: usize = 512;
+
 impl std::fmt::Display for HorizonHttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Horizon returned {}: {}", self.status, self.body)
+        write!(
+            f,
+            "Horizon returned {}: {}",
+            self.status,
+            summarize_error_body(&self.body)
+        )
     }
+}
+
+/// Summarise a Horizon error body for logging: the problem+json `title` and
+/// `detail` when present, otherwise the raw body, truncated to
+/// [`MAX_ERROR_BODY_BYTES`] on a char boundary.
+fn summarize_error_body(body: &str) -> String {
+    let problem = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            let field = |key: &str| v.get(key).and_then(|s| s.as_str()).map(str::to_owned);
+            match (field("title"), field("detail")) {
+                (Some(t), Some(d)) => Some(format!("{t}: {d}")),
+                (t, d) => t.or(d),
+            }
+        });
+    let text = problem.as_deref().unwrap_or(body);
+    if text.len() <= MAX_ERROR_BODY_BYTES {
+        return text.to_owned();
+    }
+    let mut end = MAX_ERROR_BODY_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… [truncated, {} bytes total]", &text[..end], text.len())
 }
 
 impl std::error::Error for HorizonHttpError {}
@@ -915,6 +948,101 @@ pub async fn check_trustlines(state: &Arc<AppState>) -> anyhow::Result<Vec<Strin
     Ok(missing_codes)
 }
 
+/// One claimable balance as returned by Horizon's `/claimable_balances`.
+///
+/// Wallets and exchanges sometimes pay by creating a claimable balance naming
+/// the gateway as claimant (`create_claimable_balance`) instead of a `payment`.
+/// Such funds never appear in the payments stream, so they never settle an
+/// intent (issue #1181).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClaimableBalance {
+    pub id: String,
+    pub asset: String,
+    pub amount: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaimableBalancesPage {
+    #[serde(rename = "_embedded")]
+    embedded: ClaimableBalancesEmbedded,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaimableBalancesEmbedded {
+    records: Vec<ClaimableBalance>,
+}
+
+/// Page size for the claimable-balance query. Horizon's default is 10, which
+/// would understate the backlog; this is also Horizon's maximum.
+const CLAIMABLE_BALANCE_LIMIT: u32 = 200;
+
+/// Fetch the unclaimed claimable balances that name `claimant` as a claimant
+/// (`/claimable_balances?claimant=...`). At most [`CLAIMABLE_BALANCE_LIMIT`] are
+/// returned in one call, so the count is a lower bound once that many exist.
+pub async fn fetch_claimable_balances(
+    client: &reqwest::Client,
+    horizon_url: &str,
+    claimant: &str,
+) -> anyhow::Result<Vec<ClaimableBalance>> {
+    let mut url = reqwest::Url::parse(horizon_url)
+        .map_err(|e| anyhow::anyhow!("invalid Horizon URL {horizon_url:?}: {e}"))?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("Horizon URL cannot be used as a path base"))?;
+        segments.pop_if_empty();
+        segments.push("claimable_balances");
+    }
+    url.query_pairs_mut()
+        .append_pair("claimant", claimant)
+        .append_pair("limit", &CLAIMABLE_BALANCE_LIMIT.to_string());
+    let resp = client
+        .get(url)
+        .header("Accept", "application/json")
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let retry_after = parse_retry_after(resp.headers());
+        let body = resp.text().await.unwrap_or_default();
+        return Err(HorizonHttpError {
+            status,
+            retry_after,
+            body,
+        }
+        .into());
+    }
+    let page: ClaimableBalancesPage = resp.json().await?;
+    Ok(page.embedded.records)
+}
+
+/// Count the claimable balances naming the gateway as claimant, record the count
+/// in `horizon_metrics` (a gauge, so it falls back to zero once they are
+/// claimed or returned), and warn while any remain.
+///
+/// Nothing is credited: a claimable balance carries no memo, so it cannot be
+/// matched to an intent. The operator must claim or refund it manually.
+/// Best-effort like [`check_trustlines`]: a failure is returned for logging and
+/// leaves the gauge untouched.
+pub async fn check_claimable_balances(state: &Arc<AppState>) -> anyhow::Result<usize> {
+    let balances = fetch_claimable_balances(
+        &state.http,
+        &state.config.horizon_url,
+        &state.config.gateway_public,
+    )
+    .await?;
+    let count = balances.len();
+    state.horizon_metrics.set_unclaimed_claimable_balances(count as u64);
+    if count > 0 {
+        warn!(
+            count,
+            "claimable balances naming the gateway as claimant are unclaimed; payments \
+             sent this way never settle an intent and need to be claimed or refunded"
+        );
+    }
+    Ok(count)
+}
+
 /// Background task that re-runs [`check_trustlines`] on `TRUSTLINE_CHECK_INTERVAL_SECS`
 /// for as long as the gateway wallet is configured — a trustline can be
 /// revoked, or an asset added to `ACCEPTED_ASSETS`, at any time after boot, so
@@ -952,6 +1080,9 @@ pub async fn run_trustline_checker(
         // reaches this loop.
         if let Err(e) = check_trustlines(&state).await {
             warn!(error = %e, "could not verify gateway trustlines");
+        }
+        if let Err(e) = check_claimable_balances(&state).await {
+            warn!(error = %e, "could not check gateway claimable balances");
         }
     }
 }
