@@ -61,6 +61,15 @@ CREATE TABLE merchants (
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
         )
 ;
+CREATE TABLE payment_alternatives (
+            payment_id TEXT NOT NULL,
+            asset TEXT NOT NULL,
+            asset_issuer TEXT,
+            amount TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            PRIMARY KEY (payment_id, asset, asset_issuer)
+        )
+;
 CREATE TABLE payments (
             id TEXT PRIMARY KEY,
             merchant_id TEXT NOT NULL DEFAULT 'anonymous' REFERENCES merchants(id) ON DELETE CASCADE,

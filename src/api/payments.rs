@@ -181,8 +181,12 @@ pub struct CreatePaymentRequest {
     /// A fiat price, converted to `asset` at the configured rate and recorded on
     /// the intent as a quote. Exactly one of `amount` or `price` must be given.
     pub price: Option<PriceRequest>,
-    #[serde(default = "default_asset")]
-    pub asset: String,
+    /// The asset to price the intent in. Defaults to XLM when omitted. Not
+    /// allowed together with `accept`.
+    pub asset: Option<String>,
+    /// Several `(asset, amount)` pairs the intent accepts, sharing one memo. The
+    /// first matching payment settles it. Replaces `asset`, `amount` and `price`.
+    pub accept: Option<Vec<AcceptRequest>>,
     pub webhook_url: Option<String>,
 }
 
@@ -192,8 +196,69 @@ pub struct PriceRequest {
     pub amount: String,
 }
 
-fn default_asset() -> String {
-    "XLM".into()
+#[derive(Deserialize)]
+pub struct AcceptRequest {
+    pub asset: String,
+    pub amount: String,
+}
+
+/// Most `(asset, amount)` pairs one intent may accept.
+const MAX_ACCEPTED_PAIRS: usize = 4;
+
+/// Resolve an asset code against the allow-list, so the issuer is known.
+fn resolve_asset<'a>(
+    accepted: &'a [crate::config::AcceptedAsset],
+    asset: &str,
+) -> Result<&'a crate::config::AcceptedAsset, AppError> {
+    accepted.iter().find(|a| a.code == asset).ok_or_else(|| {
+        let codes = accepted
+            .iter()
+            .map(|a| a.code.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        AppError::bad_request(
+            "unsupported_asset",
+            format!("unsupported asset '{}'; supported: {}", asset, codes),
+        )
+    })
+}
+
+/// Validate the `accept` list of a multi-asset intent (issue #1204). Each entry
+/// must name a supported asset with a valid amount, and an asset may be listed
+/// only once, since the first matching payment must identify the pair alone.
+fn resolve_accepted_pairs(
+    accepted: &[crate::config::AcceptedAsset],
+    entries: &[AcceptRequest],
+) -> Result<Vec<db::AcceptedPair>, AppError> {
+    if entries.is_empty() || entries.len() > MAX_ACCEPTED_PAIRS {
+        return Err(AppError::bad_request(
+            "invalid_request",
+            format!("accept must list between 1 and {MAX_ACCEPTED_PAIRS} asset/amount pairs"),
+        ));
+    }
+    let mut pairs: Vec<db::AcceptedPair> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let asset = entry.asset.to_uppercase();
+        let allowed = resolve_asset(accepted, &asset)?;
+        if !money::is_valid_amount(&entry.amount) {
+            return Err(AppError::bad_request(
+                "invalid_amount",
+                "accept[].amount must be a positive number with at most 7 decimal places",
+            ));
+        }
+        if pairs.iter().any(|p| p.asset == asset) {
+            return Err(AppError::bad_request(
+                "invalid_request",
+                format!("accept lists asset '{asset}' more than once"),
+            ));
+        }
+        pairs.push(db::AcceptedPair {
+            asset,
+            asset_issuer: allowed.issuer.clone(),
+            amount: entry.amount.clone(),
+        });
+    }
+    Ok(pairs)
 }
 
 /// Convert a fiat `price` into an amount of `asset` at the configured rate,
@@ -236,6 +301,27 @@ fn quote_price(
     Ok((money::stroops_to_string(stroops), quote))
 }
 
+/// The JSON view of an intent returned by create. A multi-asset intent (issue
+/// #1204) also lists every `(asset, amount)` pair it accepts; `asset` and
+/// `amount` then describe the primary pair until a payment settles the intent.
+async fn created_json(
+    pool: &db::Db,
+    payment: &db::Payment,
+    network: &str,
+) -> Result<Value, AppError> {
+    let mut view = to_json_with_network(payment, network);
+    let pairs = db::accepted_pairs(pool, payment).await?;
+    if pairs.len() > 1 {
+        view["accepts"] = Value::Array(
+            pairs
+                .iter()
+                .map(|p| json!({ "asset": p.asset, "amount": p.amount }))
+                .collect(),
+        );
+    }
+    Ok(view)
+}
+
 pub async fn create(
     State(state): State<Arc<AppState>>,
     Extension(AuthenticatedMerchant(merchant_id)): Extension<AuthenticatedMerchant>,
@@ -243,43 +329,52 @@ pub async fn create(
     headers: HeaderMap,
     JsonBody(body): JsonBody<CreatePaymentRequest>,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
-    let asset = body.asset.to_uppercase();
-    let accepted = &state.config.accepted_assets;
-    /* Resolve the *whole* asset identity, not just the code: the issuer is
-    persisted with the intent so the pair can be audited, reported to the
-    merchant, and reconciled against an external ledger later (issue #223).
-    Where the allow-list carries two entries for one code, the first wins —
-    the same entry the previous code-only check would have accepted. */
-    let Some(accepted_asset) = accepted.iter().find(|a| a.code == asset) else {
-        let codes = accepted
-            .iter()
-            .map(|a| a.code.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(AppError::bad_request(
-            "unsupported_asset",
-            format!("unsupported asset '{}'; supported: {}", body.asset, codes),
-        ));
-    };
-    let (amount, quote) = match (&body.amount, &body.price) {
-        (Some(amount), None) => {
-            if !money::is_valid_amount(amount) {
+    /* The intent's pairs: the whole asset identity (code and issuer) is kept,
+    not just the code, so it can be audited, reported to the merchant, and
+    reconciled against an external ledger later (issue #223). `pairs[0]` is the
+    intent's primary asset; a multi-asset intent (issue #1204) stores every
+    pair. */
+    let multi = body.accept.is_some();
+    let (pairs, quote) = match &body.accept {
+        Some(entries) => {
+            if body.asset.is_some() || body.amount.is_some() || body.price.is_some() {
                 return Err(AppError::bad_request(
-                    "invalid_amount",
-                    "amount must be a positive number with at most 7 decimal places",
+                    "invalid_request",
+                    "accept cannot be combined with asset, amount, or price",
                 ));
             }
-            (amount.clone(), None)
+            (resolve_accepted_pairs(&state.config.accepted_assets, entries)?, None)
         }
-        (None, Some(price)) => {
-            let (amount, quote) = quote_price(&state.config.fiat_rates, &asset, price)?;
-            (amount, Some(quote))
-        }
-        _ => {
-            return Err(AppError::bad_request(
-                "invalid_request",
-                "provide exactly one of amount or price",
-            ));
+        None => {
+            let asset = body.asset.as_deref().unwrap_or("XLM").to_uppercase();
+            let accepted_asset = resolve_asset(&state.config.accepted_assets, &asset)?;
+            let (amount, quote) = match (&body.amount, &body.price) {
+                (Some(amount), None) => {
+                    if !money::is_valid_amount(amount) {
+                        return Err(AppError::bad_request(
+                            "invalid_amount",
+                            "amount must be a positive number with at most 7 decimal places",
+                        ));
+                    }
+                    (amount.clone(), None)
+                }
+                (None, Some(price)) => {
+                    let (amount, quote) = quote_price(&state.config.fiat_rates, &asset, price)?;
+                    (amount, Some(quote))
+                }
+                _ => {
+                    return Err(AppError::bad_request(
+                        "invalid_request",
+                        "provide exactly one of amount or price",
+                    ));
+                }
+            };
+            let pair = db::AcceptedPair {
+                asset,
+                asset_issuer: accepted_asset.issuer.clone(),
+                amount,
+            };
+            (vec![pair], quote)
         }
     };
     if let Some(url) = &body.webhook_url {
@@ -353,7 +448,7 @@ pub async fn create(
             db::find_payment_id_by_idempotency_key(&state.pool, &merchant_id, key).await?
     {
         if let Some(payment) = db::get_payment(&state.pool, &existing_id).await? {
-            return Ok((StatusCode::OK, Json(to_json_with_network(&payment, &state.config.network))));
+            return Ok((StatusCode::OK, Json(created_json(&state.pool, &payment, &state.config.network).await?)));
         }
         sqlx::query("DELETE FROM idempotency_keys WHERE merchant_id = ? AND idempotency_key = ?")
             .bind(&merchant_id)
@@ -375,7 +470,7 @@ pub async fn create(
             for it with a short retry loop and then return that payment. */
             for _ in 0..50 {
                 if let Some(payment) = db::get_payment(&state.pool, &canonical_id).await? {
-                    return Ok((StatusCode::OK, Json(to_json_with_network(&payment, &state.config.network))));
+                    return Ok((StatusCode::OK, Json(created_json(&state.pool, &payment, &state.config.network).await?)));
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
@@ -389,20 +484,23 @@ pub async fn create(
 
     let memo = generate_unique_memo(&state.pool).await?;
 
-    let payment = db::create_payment_quoted(
+    let primary = &pairs[0];
+    let stored: &[db::AcceptedPair] = if multi { &pairs } else { &[] };
+    let payment = db::create_payment_with_pairs(
         &state.pool,
         db::NewPayment {
             id: &id,
             merchant_id: &merchant_id,
             destination_address: &state.config.gateway_public,
             memo: &memo,
-            amount: &amount,
-            asset: &asset,
-            asset_issuer: accepted_asset.issuer.as_deref(),
+            amount: &primary.amount,
+            asset: &primary.asset,
+            asset_issuer: primary.asset_issuer.as_deref(),
             webhook_url: body.webhook_url.as_deref(),
             ttl_secs: state.config.payment_ttl_secs as i64,
         },
         quote.as_ref(),
+        stored,
     )
     .await?;
 
@@ -423,7 +521,7 @@ pub async fn create(
         "payment created"
     );
 
-    Ok((StatusCode::CREATED, Json(to_json_with_network(&payment, &state.config.network))))
+    Ok((StatusCode::CREATED, Json(created_json(&state.pool, &payment, &state.config.network).await?)))
 }
 
 /// `GET /payments/:id` — status for one payment.

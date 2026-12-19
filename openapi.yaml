@@ -2035,7 +2035,33 @@ components:
           description: >-
             Defaults to XLM when omitted. Because the default applies silently,
             a misspelled field name (e.g. `assset`) would otherwise create an
-            XLM intent; it is rejected as unknown_field instead.
+            XLM intent; it is rejected as unknown_field instead. Not allowed
+            together with `accept`.
+        accept:
+          type: array
+          minItems: 1
+          maxItems: 4
+          description: >-
+            Several `(asset, amount)` pairs the intent accepts, all sharing one
+            memo and one destination. The first matching payment settles the
+            intent in that pair; the other pairs are then no longer payable.
+            Each asset may be listed once. Replaces `asset`, `amount` and
+            `price`. The response lists the pairs under `accepts`, and `asset`
+            and `amount` describe the first pair until a payment settles the
+            intent. See docs/multi-asset-intents.md.
+          items:
+            type: object
+            additionalProperties: false
+            required: [asset, amount]
+            properties:
+              asset:
+                type: string
+                description: A supported asset code, e.g. XLM or USDC.
+                example: USDC
+              amount:
+                type: string
+                description: Positive decimal, up to 7 decimal places.
+                example: "10.00"
         webhook_url:
           type: string
           format: uri

@@ -24,7 +24,7 @@ use std::collections::BTreeSet;
 fn create_payment_request_spec_matches_struct_fields() {
     // Mirrors `CreatePaymentRequest` in src/api/payments.rs. If that struct's
     // fields change, this list (and the assertion below) must change with it.
-    let struct_fields: BTreeSet<&str> = ["amount", "asset", "price", "webhook_url"]
+    let struct_fields: BTreeSet<&str> = ["accept", "amount", "asset", "price", "webhook_url"]
         .into_iter()
         .collect();
 

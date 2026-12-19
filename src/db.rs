@@ -499,6 +499,25 @@ pub async fn migrate(pool: &Db) -> Result<()> {
     .execute(&mut *tx)
     .await?;
 
+    /* Extra `(asset, amount)` pairs a multi-asset intent accepts (issue #1204).
+    Every pair of such an intent is stored here, in the order the merchant
+    listed them, including the first one, which is also mirrored into
+    `payments` for single-asset readers. Intents created with a single asset
+    have no rows here. Like `processed_transactions`, rows are not keyed by a
+    foreign key, so rebuilding `payments` cannot cascade-delete them. */
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS payment_alternatives (
+            payment_id TEXT NOT NULL,
+            asset TEXT NOT NULL,
+            asset_issuer TEXT,
+            amount TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            PRIMARY KEY (payment_id, asset, asset_issuer)
+        )",
+    )
+    .execute(&mut *tx)
+    .await?;
+
     /* Migration: add `operation_index` to existing databases that were created
     before issue #613 was fixed. SQLite forbids a non-constant DEFAULT on
     ALTER TABLE ADD COLUMN, but 0 is a constant and correct: every row written
@@ -885,6 +904,28 @@ pub async fn create_payment_quoted(
     new: NewPayment<'_>,
     quote: Option<&PaymentQuote>,
 ) -> Result<Payment> {
+    create_payment_with_pairs(pool, new, quote, &[]).await
+}
+
+/// One `(asset, amount)` pair an intent accepts (issue #1204).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedPair {
+    pub asset: String,
+    /// Issuer of `asset`, or `None` for the native asset.
+    pub asset_issuer: Option<String>,
+    pub amount: String,
+}
+
+/// [`create_payment_quoted`], additionally recording every pair in `pairs` as an
+/// acceptable payment for the intent. When `pairs` is non-empty, the first
+/// pair must be the one in `new` (it is also the intent's primary asset). The
+/// intent and its pairs are inserted in one transaction.
+pub async fn create_payment_with_pairs(
+    pool: &Db,
+    new: NewPayment<'_>,
+    quote: Option<&PaymentQuote>,
+    pairs: &[AcceptedPair],
+) -> Result<Payment> {
     /* Canonicalize the amount: parse to stroops, then convert back to the
     canonical string representation. This ensures "10.00", "10.0", and "10"
     all serialize identically, eliminating spurious string-based comparisons
@@ -896,6 +937,7 @@ pub async fn create_payment_quoted(
     /* Compute the expiry as `now + ttl_secs` in SQLite so it shares the exact
     clock and RFC 3339 format as created_at. */
     let ttl_modifier = format!("{:+} seconds", new.ttl_secs);
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO payments (id, merchant_id, destination_address, memo, amount, asset, asset_issuer, webhook_url, expires_at,
                                price_currency, price_amount, quote_rate, quoted_at)
@@ -916,8 +958,25 @@ pub async fn create_payment_quoted(
     .bind(quote.map(|q| q.price_amount.as_str()))
     .bind(quote.map(|q| q.rate.as_str()))
     .bind(quote.is_some())
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+
+    for (position, pair) in pairs.iter().enumerate() {
+        let stroops = crate::money::parse_stroops(&pair.amount)
+            .ok_or_else(|| anyhow::anyhow!("Invalid amount"))?;
+        sqlx::query(
+            "INSERT INTO payment_alternatives (payment_id, asset, asset_issuer, amount, position)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(new.id)
+        .bind(&pair.asset)
+        .bind(pair.asset_issuer.as_deref())
+        .bind(crate::money::stroops_to_string(stroops))
+        .bind(position as i64)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
 
     get_payment(pool, new.id)
         .await?
@@ -1197,6 +1256,73 @@ pub async fn find_by_memo_any_status(pool: &Db, memo: &str) -> Result<Option<Pay
     .await?;
 
     Ok(row.as_ref().map(row_to_payment))
+}
+
+impl Payment {
+    /// The `(asset, amount)` pair this intent's own columns currently price in.
+    pub fn current_pair(&self) -> AcceptedPair {
+        AcceptedPair {
+            asset: self.asset.clone(),
+            asset_issuer: self.asset_issuer.clone(),
+            amount: self.amount.clone(),
+        }
+    }
+
+    /// A copy of this intent priced in `pair` instead of its own asset, used to
+    /// verify or describe a payment made in that asset.
+    pub fn with_pair(&self, pair: &AcceptedPair) -> Payment {
+        let mut priced = self.clone();
+        priced.asset = pair.asset.clone();
+        priced.asset_issuer = pair.asset_issuer.clone();
+        priced.amount = pair.amount.clone();
+        priced
+    }
+}
+
+/// Every `(asset, amount)` pair `payment` accepts, in the order the merchant
+/// listed them. An intent created with one asset stores no extra rows, so its
+/// own pair is returned.
+pub async fn accepted_pairs(pool: &Db, payment: &Payment) -> Result<Vec<AcceptedPair>> {
+    let rows = sqlx::query(
+        "SELECT asset, asset_issuer, amount FROM payment_alternatives
+         WHERE payment_id = ? ORDER BY position",
+    )
+    .bind(&payment.id)
+    .fetch_all(pool)
+    .await?;
+    if rows.is_empty() {
+        return Ok(vec![payment.current_pair()]);
+    }
+    Ok(rows
+        .iter()
+        .map(|row| AcceptedPair {
+            asset: row.get("asset"),
+            asset_issuer: row.get("asset_issuer"),
+            amount: row.get("amount"),
+        })
+        .collect())
+}
+
+/// Price a multi-asset intent in `pair`, the first accepted pair a payment
+/// matched (issue #1204). The lock is taken only while the intent is `pending`
+/// with nothing yet received, so a payment in a different asset that races it
+/// cannot re-price the intent. Returns `true` when this call took the lock.
+pub async fn lock_intent_pair(pool: &Db, id: &str, pair: &AcceptedPair) -> Result<bool> {
+    let result = sqlx::query(
+        "UPDATE payments
+            SET asset = ?, asset_issuer = ?, amount = ?,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+          WHERE id = ?
+            AND status = 'pending'
+            AND paid_amount IS NULL",
+    )
+    .bind(&pair.asset)
+    .bind(pair.asset_issuer.as_deref())
+    .bind(&pair.amount)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
 }
 
 /// Transition a payment to a new status, returning `true` when the row was
