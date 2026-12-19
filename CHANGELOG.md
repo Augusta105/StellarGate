@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documented
+
+- **Soroban / Stellar Asset Contract transfers are a known limitation (#1182).**
+  `invoke_host_function` operations (smart-wallet SAC `transfer` calls) are not
+  read, so they never settle an intent. README's Payment Resolution Policy now
+  documents this and the memo-handling reason it is not implemented yet.
+
 ### Fixed
 
 - **`create_merchant` no longer writes `merchants.api_key_hash` (#1004).**

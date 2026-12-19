@@ -1379,6 +1379,7 @@ Every on-chain payment matched by memo, destination, and asset resolves as follo
 
 - Only a **single** top-up is tracked per underpaid intent. If more is needed, the payer should send the full remaining `delta` in one transaction.
 - Once an intent is `completed`, further payments to the same address and memo fire a `payment.unexpected` webhook so the merchant can refund them, but the intent's `completed` status is not changed.
+- **Soroban / Stellar Asset Contract transfers are not detected (#1182).** Since Protocol 20, a payment can also be an `invoke_host_function` operation calling the SAC `transfer` function (the only way smart wallets with passkey or contract accounts can pay). Horizon reports these as `invoke_host_function` with `asset_balance_changes`, not as `payment`. The poller and stream only settle `payment`, `path_payment_strict_send` and `path_payment_strict_receive` operations, so a SAC transfer to the gateway never settles an intent and never fires `payment.unexpected`. Such a payment must be re-sent as a classic `payment` to settle. Reading `asset_balance_changes` is not implemented because a SAC transfer carries no memo argument of its own, so matching it would rely on the transaction memo alone, which smart-wallet transactions often omit. This needs a decision on memo handling before it is built.
 
 ---
 
