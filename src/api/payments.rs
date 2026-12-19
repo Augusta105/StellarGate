@@ -801,6 +801,7 @@ fn delivery_to_json(d: &db::WebhookDelivery) -> Value {
         "manual_attempts": d.manual_attempts,
         "last_attempt": d.last_attempt,
         "acknowledged_at": d.acknowledged_at,
+        "claimed_at": d.claimed_at,
         "created_at": d.created_at,
     })
 }

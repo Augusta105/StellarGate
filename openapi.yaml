@@ -2081,6 +2081,14 @@ components:
             POST /v1/payments/webhooks/redeliver. A non-null value means
             somebody has acted on this failure, and the row returns to
             ordinary retention.
+        claimed_at:
+          type: [string, "null"]
+          format: date-time
+          description: >-
+            Set when a dispatcher claims the delivery for an in-flight attempt
+            and cleared when that attempt finishes. A `sending` row whose
+            claimed_at is old is a stale claim; compare it against the current
+            time to judge how long it has been stuck.
         created_at:
           type: string
           format: date-time
