@@ -784,8 +784,8 @@ async fn issue_api_key(
     let bytes = to_bytes(req.into_body(), MAX_BODY_BYTES)
         .await
         .map_err(|_| AppError::bad_request("invalid_request", "invalid request body"))?;
-    let label = if bytes.is_empty() {
-        None
+    let body = if bytes.is_empty() {
+        IssueKeyRequest::default()
     } else {
         if !content_type.starts_with("application/json") {
             return Err(AppError::unsupported_media_type(
@@ -795,8 +795,8 @@ async fn issue_api_key(
         }
         serde_json::from_slice::<IssueKeyRequest>(&bytes)
             .map_err(|_| AppError::bad_request("invalid_request", "invalid request body"))?
-            .label
     };
+    let label = body.label;
     if let Some(l) = &label
         && l.len() > 100
     {
@@ -806,6 +806,28 @@ async fn issue_api_key(
         ));
     }
 
+    // Optional RFC 3339 expiry. Parsed here so a malformed or already-past
+    // value is rejected up front rather than silently minting a dead key.
+    let expires_at = match body.expires_at.as_deref() {
+        None => None,
+        Some(raw) => {
+            let parsed = time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+                .map_err(|_| {
+                    AppError::bad_request(
+                        "invalid_expires_at",
+                        "expires_at must be an RFC 3339 timestamp",
+                    )
+                })?;
+            if parsed <= time::OffsetDateTime::now_utc() {
+                return Err(AppError::bad_request(
+                    "invalid_expires_at",
+                    "expires_at must be in the future",
+                ));
+            }
+            Some(parsed.unix_timestamp())
+        }
+    };
+
     let (raw_key, prefix) = db::generate_api_key();
     let key_id = db::create_api_key(
         &state.pool,
@@ -813,6 +835,7 @@ async fn issue_api_key(
         &raw_key,
         &prefix,
         label.as_deref(),
+        expires_at,
     )
     .await?;
 
@@ -863,7 +886,9 @@ async fn list_api_keys(
             "created_at": k.created_at,
             "last_used_at": k.last_used_at,
             "revoked_at": k.revoked_at,
-            "active": k.revoked_at.is_none(),
+            "expires_at": k.expires_at,
+            "expired": k.expired,
+            "active": k.revoked_at.is_none() && !k.expired,
         })).collect::<Vec<_>>(),
     })))
 }
@@ -931,9 +956,11 @@ async fn revoke_api_key(
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Default)]
 struct IssueKeyRequest {
     label: Option<String>,
+    /// Optional RFC 3339 instant after which the key is rejected.
+    expires_at: Option<String>,
 }
 
 async fn dashboard_manifest(headers: HeaderMap) -> impl IntoResponse {

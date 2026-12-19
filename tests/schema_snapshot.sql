@@ -38,7 +38,8 @@ CREATE TABLE api_keys (
             label TEXT,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
             last_used_at TEXT,
-            revoked_at TEXT
+            revoked_at TEXT,
+            expires_at TEXT
         )
 ;
 CREATE TABLE idempotency_keys (
@@ -113,7 +114,9 @@ CREATE TRIGGER trg_api_keys_keep_one_active
          WHEN OLD.revoked_at IS NULL
           AND NEW.revoked_at IS NOT NULL
           AND (SELECT COUNT(*) FROM api_keys
-                WHERE merchant_id = OLD.merchant_id AND revoked_at IS NULL) <= 1
+                WHERE merchant_id = OLD.merchant_id AND revoked_at IS NULL
+                  AND (expires_at IS NULL
+                       OR expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now'))) <= 1
          BEGIN
              SELECT RAISE(ABORT, 'last_active_key');
          END
