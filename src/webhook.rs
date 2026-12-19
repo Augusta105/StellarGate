@@ -261,8 +261,8 @@ pub async fn dispatch(state: &AppState, payment: &db::Payment, event: &str, delt
             Ok(resp) => {
                 warn!(payment_id = %payment.id, status = %resp.status(), attempt, "webhook rejected");
             }
-            Err(e) => {
-                warn!(payment_id = %payment.id, error = %e, attempt, "webhook request failed");
+            Err(_e) => {
+                warn!(payment_id = %payment.id, url = %redact_url(&url), attempt, "webhook request failed");
             }
         }
 
@@ -554,8 +554,8 @@ async fn redrive_one(state: &Arc<AppState>, delivery: db::WebhookDelivery) {
                 "pending"
             }
         }
-        Err(e) => {
-            warn!(delivery_id = %delivery.id, error = %e, %attempt, "redrive attempt failed");
+        Err(_e) => {
+            warn!(delivery_id = %delivery.id, url = %redact_url(&delivery.url), %attempt, "redrive attempt failed");
             if attempt >= state.config.webhook_redrive_max_attempts as i64 {
                 state.webhook_metrics.record_failed();
                 state

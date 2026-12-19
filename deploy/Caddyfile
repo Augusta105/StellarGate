@@ -73,6 +73,12 @@
 	}
 
 	log {
+		format filter {
+			wrap json
+			fields {
+				request>headers>X-Admin-Secret delete
+			}
+		}
 		output file /data/access.log {
 			roll_size 10MiB
 			roll_keep 5

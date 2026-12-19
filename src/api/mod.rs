@@ -597,7 +597,13 @@ async fn require_admin_secret(
     let provided_digest = Sha256::digest(provided.as_bytes());
     let configured_digest = Sha256::digest(configured.as_bytes());
 
-    if provided_digest != configured_digest {
+    let matches = provided_digest
+        .iter()
+        .zip(configured_digest.iter())
+        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+        == 0;
+    if !matches {
+        tracing::warn!("metrics authentication failed");
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "missing or invalid admin secret", "code": "unauthorized" })),
@@ -1040,9 +1046,9 @@ fn rate_limited_bucket(req: &Request) -> Option<&'static str> {
     // even when the service is under load.
     if req.method() == axum::http::Method::GET {
         match path {
-            "/health" | "/ready" | "/metrics" => return None,
+            "/health" | "/ready" => return None,
             // v1-prefixed operational paths are also exempt.
-            "/v1/health" | "/v1/ready" | "/v1/metrics" => return None,
+            "/v1/health" | "/v1/ready" => return None,
             _ => {}
         }
     }
