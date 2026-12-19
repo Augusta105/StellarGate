@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`GET /v1/assets` reports whether each asset is currently receivable
+  (#1191).** Each entry now carries `receivable` (from the last trustline
+  check) and `reason` (`no_trustline`, `unauthorized`, or `unverified`; `null`
+  when receivable). XLM is always receivable.
+
 - **`create_merchant` no longer writes `merchants.api_key_hash` (#1004).**
   New merchants are inserted with `api_key_hash = NULL`. The column exists
   only for compatibility with pre-`api_keys` rows; the legacy migration that
