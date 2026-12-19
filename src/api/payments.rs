@@ -737,6 +737,40 @@ pub async fn list_webhooks(
     })))
 }
 
+/// `GET /v1/payments/{id}/transactions` — every on-chain operation credited to
+/// the payment, so a merchant can reconcile partial payments and see which
+/// transactions to refund.
+pub async fn list_transactions(
+    State(state): State<Arc<AppState>>,
+    Extension(AuthenticatedMerchant(merchant_id)): Extension<AuthenticatedMerchant>,
+    Path(payment_id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    // Same ownership check as `list_webhooks`: another merchant's payment gets
+    // the same 404 as a missing one.
+    let payment = db::get_payment(&state.pool, &payment_id)
+        .await?
+        .filter(|p| p.merchant_id == merchant_id)
+        .ok_or_else(|| {
+            AppError::new(
+                StatusCode::NOT_FOUND,
+                "payment_not_found",
+                "payment not found",
+            )
+        })?;
+
+    let transactions = db::list_processed_transactions(&state.pool, &payment.id).await?;
+
+    Ok(Json(json!({
+        "payment_id": payment.id,
+        "transactions": transactions.iter().map(|t| json!({
+            "tx_hash": t.tx_hash,
+            "operation_index": t.operation_index,
+            "amount": money::stroops_to_string(t.amount_stroops),
+            "recorded_at": t.recorded_at,
+        })).collect::<Vec<_>>(),
+    })))
+}
+
 pub async fn acknowledge_webhook(
     State(state): State<Arc<AppState>>,
     Extension(AuthenticatedMerchant(merchant_id)): Extension<AuthenticatedMerchant>,

@@ -1018,6 +1018,57 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /v1/payments/{id}/transactions:
+    get:
+      operationId: listPaymentTransactions
+      summary: List on-chain transactions credited to a payment
+      description: >-
+        Every transaction operation recorded against the payment, oldest first.
+        A payment can be paid by several transactions (top-ups, multi-operation
+        transactions), and each one appears here. Scoped to the authenticated
+        merchant; another merchant's payment returns 404.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PaymentId"
+      responses:
+        "200":
+          description: Transactions credited to the payment
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaymentTransactionsResponse"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /payments/{id}/transactions:
+    get:
+      operationId: listPaymentTransactionsLegacy
+      summary: List on-chain transactions credited to a payment (deprecated)
+      description: Deprecated alias of `GET /v1/payments/{id}/transactions`.
+      deprecated: true
+      parameters:
+        - $ref: "#/components/parameters/PaymentId"
+      responses:
+        "200":
+          description: Transactions credited to the payment
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/XRequestId"
+            Deprecation:
+              $ref: "#/components/headers/Deprecation"
+            Link:
+              $ref: "#/components/headers/Link"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaymentTransactionsResponse"
+        "404":
+          $ref: "#/components/responses/DeprecatedNotFound"
+
   /v1/payments/{id}/webhooks:
     get:
       operationId: listWebhookDeliveries
@@ -2083,6 +2134,34 @@ components:
           type: string
           format: date-time
 
+    PaymentTransaction:
+      type: object
+      required: [tx_hash, operation_index, amount, recorded_at]
+      properties:
+        tx_hash:
+          type: string
+          description: Hash of the Stellar transaction that carried the operation
+        operation_index:
+          type: integer
+          minimum: 0
+          description: Index of the payment operation within the transaction (0-based)
+        amount:
+          type: string
+          description: Amount credited by this operation, in XLM (minimal decimal)
+        recorded_at:
+          type: string
+          description: When the operation was recorded against the payment (UTC)
+    PaymentTransactionsResponse:
+      type: object
+      required: [payment_id, transactions]
+      properties:
+        payment_id:
+          type: string
+          format: uuid
+        transactions:
+          type: array
+          items:
+            $ref: "#/components/schemas/PaymentTransaction"
     ListWebhookDeliveriesResponse:
       type: object
       required: [payment_id, deliveries, limit]

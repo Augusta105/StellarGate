@@ -1205,6 +1205,42 @@ pub async fn sum_processed_stroops(pool: &Db, payment_id: &str) -> Result<i64> {
     Ok(total)
 }
 
+/// One on-chain operation credited to a payment, as recorded in
+/// `processed_transactions`.
+#[derive(Debug, Clone)]
+pub struct ProcessedTransaction {
+    pub tx_hash: String,
+    pub operation_index: i64,
+    pub amount_stroops: i64,
+    pub recorded_at: String,
+}
+
+/// Every transaction operation credited to `payment_id`, oldest first. The
+/// caller is responsible for checking that the payment belongs to the merchant.
+pub async fn list_processed_transactions(
+    pool: &Db,
+    payment_id: &str,
+) -> Result<Vec<ProcessedTransaction>> {
+    let rows = sqlx::query(
+        "SELECT tx_hash, operation_index, amount_stroops, created_at
+         FROM processed_transactions WHERE payment_id = ?
+         ORDER BY created_at ASC, tx_hash ASC, operation_index ASC",
+    )
+    .bind(payment_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .iter()
+        .map(|row| ProcessedTransaction {
+            tx_hash: row.get("tx_hash"),
+            operation_index: row.get("operation_index"),
+            amount_stroops: row.get("amount_stroops"),
+            recorded_at: row.get("created_at"),
+        })
+        .collect())
+}
+
 /// Read a value from the durable key/value state table, if present.
 pub async fn get_state(pool: &Db, key: &str) -> Result<Option<String>> {
     let value: Option<String> = sqlx::query_scalar("SELECT value FROM kv_state WHERE key = ?")
