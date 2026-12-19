@@ -2316,9 +2316,9 @@ import { setTrustedSvg } from "./svg.js";
     if (!select) return;
     fetch("/v1/assets", { headers: { Accept: "application/json" } })
       .then(function (res) { if (!res.ok) throw new Error("asset list unavailable"); return res.json(); })
-      .then(function (assets) {
+      .then(function (body) {
         clear(select);
-        (assets || []).forEach(function (asset) {
+        ((body && body.assets) || []).forEach(function (asset) {
           var option = document.createElement("option");
           option.value = asset.code;
           option.textContent = asset.issuer ? asset.code + " (" + asset.issuer.slice(0, 6) + "…)" : asset.code + " (native)";
@@ -2399,7 +2399,7 @@ import { setTrustedSvg } from "./svg.js";
 
   /** Show the testnet badge when the gateway isn't on the public network (#812). */
   function loadNetworkBadge() {
-    fetch("/network")
+    fetch("/v1/network")
       .then(function (res) {
         return res.json();
       })

@@ -231,8 +231,6 @@ pub fn router(state: Arc<AppState>) -> axum::Router {
     axum::Router::new()
         .route("/", get(root))
         .route("/health", get(health))
-        /* Public, unauthenticated (issue #812). */
-        .route("/network", get(network_info))
         .route("/ready", get(ready))
         /* Gated behind METRICS_TOKEN (issue #250) — unset by default, which
         denies every request rather than exposing auth/webhook counters
@@ -466,6 +464,9 @@ fn api_v1(
 
     axum::Router::new()
         .nest("/merchants", merchants)
+        /* Public, unauthenticated (issue #812). Inside `api_v1` so it is
+        reachable as `/v1/network` like every other contract route. */
+        .route("/network", get(network_info))
         .route("/assets", get(list_assets))
         .route("/status", get(status_info))
         .nest(
@@ -1592,7 +1593,7 @@ async fn list_assets(State(state): State<Arc<AppState>>) -> Json<Value> {
             })
         })
         .collect();
-    Json(json!(assets))
+    Json(json!({ "assets": assets, "network": state.config.network }))
 }
 
 async fn dashboard_i18n(headers: HeaderMap) -> Response {
@@ -2315,7 +2316,8 @@ mod tests {
         res.assert_status_ok();
 
         let body: serde_json::Value = res.json();
-        let arr = body.as_array().expect("/v1/assets must return a JSON array");
+        assert_eq!(body["network"], "testnet");
+        let arr = body["assets"].as_array().expect("/v1/assets must return an assets array");
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[0]["code"], "XLM");
         assert!(arr[0]["issuer"].is_null());

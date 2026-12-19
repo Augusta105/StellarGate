@@ -1213,6 +1213,22 @@ pub async fn earliest_open_created_at(pool: &Db) -> Result<Option<String>> {
     .map_err(Into::into)
 }
 
+/// Count open (non-expired `pending`/`underpaid`) intents whose
+/// `destination_address` is not `gateway`. After the gateway account is rotated,
+/// these still tell payers to pay the old address, which nothing watches (#1183).
+pub async fn count_open_intents_not_at(pool: &Db, gateway: &str) -> Result<i64> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM payments
+         WHERE status IN ('pending', 'underpaid')
+           AND expires_at > strftime('%Y-%m-%dT%H:%M:%SZ','now')
+           AND destination_address != ?",
+    )
+    .bind(gateway)
+    .fetch_one(pool)
+    .await
+    .map_err(Into::into)
+}
+
 /// Transition up to `batch_size` watchable payments whose TTL has elapsed to
 /// `expired`, returning the rows that were swept so the caller can fire
 /// `payment.expired` webhooks. The batch bound keeps each sweep's result set
@@ -2698,6 +2714,40 @@ mod tests {
             .expect("list_pending should succeed");
         let ids: Vec<&str> = pending.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec!["live"]);
+    }
+
+    #[tokio::test]
+    async fn count_open_intents_not_at_counts_only_stale_open_destinations() {
+        let pool = memory_db().await;
+        // Open intent at the current gateway: not stale.
+        create_payment(&pool, new_payment("current", "MEMOC", 3600))
+            .await
+            .expect("payment should be created");
+        // Open intent at an old gateway: stale.
+        create_payment(
+            &pool,
+            NewPayment {
+                destination_address: "GOLDGATEWAY",
+                ..new_payment("old", "MEMOO", 3600)
+            },
+        )
+        .await
+        .expect("payment should be created");
+        // Expired intent at an old gateway: not open, so not counted.
+        create_payment(
+            &pool,
+            NewPayment {
+                destination_address: "GOLDGATEWAY",
+                ..new_payment("dead", "MEMOD", -10)
+            },
+        )
+        .await
+        .expect("payment should be created");
+
+        let stale = count_open_intents_not_at(&pool, "GGATEWAY")
+            .await
+            .expect("count should succeed");
+        assert_eq!(stale, 1);
     }
 
     #[tokio::test]

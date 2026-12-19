@@ -1785,9 +1785,12 @@ pub async fn run_stream_listener(
         }
     };
 
+    /* Equal-jittered (`webhook::retry_delay`, #318/#1184) rather than a fixed
+    doubling schedule: after a Horizon restart every stream listener would
+    otherwise reconnect in lockstep on the same 1s/2s/4s… ladder. */
     let base_backoff = Duration::from_secs(1);
     let max_backoff = Duration::from_secs(30);
-    let mut backoff = base_backoff;
+    let mut attempt: u32 = 1;
     let mut cursor = stream_starting_cursor(&state).await;
     let mut checkpoint = CursorCheckpoint::new(&cursor);
     let idle_timeout = Duration::from_secs(state.config.stream_idle_timeout_secs);
@@ -1855,17 +1858,18 @@ pub async fn run_stream_listener(
         }
 
         if cursor != cursor_before {
-            backoff = base_backoff;
+            attempt = 1;
         }
 
+        let delay = webhook::retry_delay(attempt, base_backoff, max_backoff);
         tokio::select! {
-            _ = tokio::time::sleep(backoff) => {}
+            _ = tokio::time::sleep(delay) => {}
             _ = shutdown.changed() => {
                 info!("Horizon stream listener shutting down");
                 return TaskExit::ShutdownRequested;
             }
         }
-        backoff = (backoff * 2).min(max_backoff);
+        attempt = attempt.saturating_add(1);
     }
 }
 
