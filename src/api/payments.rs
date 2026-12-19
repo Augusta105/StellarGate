@@ -407,10 +407,10 @@ pub async fn get_by_id(
         Some(_) => {
             tracing::warn!(
                 %source_ip,
-                reason = "invalid_key",
-                "auth denied: API key did not match any merchant"
+                reason = "payment_owned_by_another_merchant",
+                "valid API key denied access to another merchant's payment"
             );
-            state.auth_metrics.record_failure_invalid_key();
+            state.auth_metrics.record_success();
             Err(AppError::not_found("payment_not_found", "payment not found"))
         }
         None => {

@@ -130,6 +130,7 @@ pub fn build_payload(payment: &db::Payment, event: &str, delta: Option<&str>) ->
         delta.and_then(|d| crate::money::parse_stroops(d).map(crate::money::stroops_to_string));
 
     let mut payload = json!({
+        "schema_version": 1,
         "event": event,
         "payment_id": payment.id,
         "merchant_id": payment.merchant_id,
@@ -242,6 +243,7 @@ pub async fn dispatch(state: &AppState, payment: &db::Payment, event: &str, delt
             .send()
             .await;
 
+        let mut receiver_retry_after = None;
         match result {
             Ok(resp) if resp.status().is_success() => {
                 info!(payment_id = %payment.id, url = %redact_url(&url), attempt, "webhook delivered");
@@ -259,6 +261,14 @@ pub async fn dispatch(state: &AppState, payment: &db::Payment, event: &str, delt
                 return;
             }
             Ok(resp) => {
+                if resp.status().as_u16() == 429 || resp.status().as_u16() == 503 {
+                    receiver_retry_after = resp
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .map(Duration::from_secs);
+                }
                 warn!(payment_id = %payment.id, status = %resp.status(), attempt, "webhook rejected");
             }
             Err(_e) => {
@@ -267,7 +277,7 @@ pub async fn dispatch(state: &AppState, payment: &db::Payment, event: &str, delt
         }
 
         if attempt < attempts {
-            tokio::time::sleep(retry_delay(attempt, base_delay, max_delay)).await;
+            tokio::time::sleep(receiver_retry_after.unwrap_or_else(|| retry_delay(attempt, base_delay, max_delay))).await;
         }
     }
 
