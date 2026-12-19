@@ -1073,8 +1073,6 @@ fn rate_limited_bucket(req: &Request) -> Option<&'static str> {
     if req.method() == axum::http::Method::GET {
         match path {
             "/health" | "/ready" | "/metrics" => return None,
-            // v1-prefixed operational paths are also exempt.
-            "/v1/health" | "/v1/ready" | "/v1/metrics" => return None,
             _ => {}
         }
     }
@@ -1833,7 +1831,6 @@ mod tests {
                 Some("merchants"),
             ),
             (Method::GET, "/health", None),
-            (Method::GET, "/v1/health", None),
         ];
 
         for (method, path, expected_bucket) in cases {
