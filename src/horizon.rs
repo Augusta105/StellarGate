@@ -1503,6 +1503,7 @@ async fn settle(
         ?settlement_latency_secs,
         "payment settled"
     );
+    crate::payment_events::publish(&payment.id);
 
     // Reflect the new state in the copy we hand to the webhook.
     let mut settled = payment.clone();

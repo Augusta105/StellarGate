@@ -1006,6 +1006,18 @@ paths:
         - bearerAuth: []  # owner      -> Payment
       parameters:
         - $ref: "#/components/parameters/PaymentId"
+        - name: wait
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+          description: >-
+            Long-poll. While the payment is still `pending`, hold the request
+            open for up to this many seconds and return as soon as it leaves
+            `pending` (settled, underpaid or expired). `0` or omitted answers
+            immediately. Values above 30 are capped at 30.
       responses:
         "200":
           description: >-
